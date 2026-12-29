@@ -1,0 +1,26 @@
+{
+  "name": "ghl-export",
+  "version": "1.0.0",
+  "description": "Standalone deterministic read-only GoHighLevel / LeadConnector workspace exporter CLI (SQLite, PostgreSQL 16, SHA-256 media, raw JSONL).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "ghl-export": "bin/ghl-export.mjs"
+  },
+  "exports": {
+    ".": "./bin/ghl-export.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node bin/ghl-export.mjs",
+    "export": "node bin/ghl-export.mjs",
+    "test": "node --test test/*.test.mjs",
+    "export:pg-ddl": "node scripts/export-postgres-ddl.mjs"
+  }
+}
