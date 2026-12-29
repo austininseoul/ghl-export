@@ -2,6 +2,7 @@
   "name": "ghl-export",
   "version": "1.0.0",
   "description": "Standalone deterministic read-only GoHighLevel / LeadConnector workspace exporter CLI (SQLite, PostgreSQL 16, SHA-256 media, raw JSONL).",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.13"

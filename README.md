@@ -153,3 +153,7 @@ console.log(manifest.records.total, manifest.sql.fkViolations);
 - Read-only only: `ghl-export` never creates, edits, sends, or deletes records in GoHighLevel.
 - Endpoints that return HTTP `403` (missing scope or plan tier) or `404` (feature disabled) are skipped and recorded in `export-audit.jsonl` without failing the run.
 - `--vulture-refresh` requires a host with headless Vulture and `playwright-core` installed (set `PLAYWRIGHT_CORE_PATH` to its `index.mjs` if it is not resolvable from this package); token-based exports (`--pit` or static `--session`) require only Node.js `>=22.13`.
+
+## License
+
+[MIT](LICENSE)
