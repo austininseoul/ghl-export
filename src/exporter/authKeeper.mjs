@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { DEFAULT_API_VERSION } from "./contract.mjs";
 
 const PLAYWRIGHT_CORE_PATH = process.env.PLAYWRIGHT_CORE_PATH;
+const VULTURE_BIN = process.env.VULTURE_BIN || "vulture";
 
 function readSessionFile(sessionPath) {
   if (!sessionPath) return null;
@@ -186,7 +187,7 @@ export function createAuthKeeper({
 
     try {
       const port = await getFreePort();
-      vultureProc = spawn("vulture", ["serve", "--port", String(port), "--realtime"], {
+      vultureProc = spawn(VULTURE_BIN, ["serve", "--port", String(port), "--realtime"], {
         stdio: "ignore",
       });
 

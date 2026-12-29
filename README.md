@@ -99,6 +99,30 @@ ghl-export \
     └── <collection>.jsonl # Exact unmodified JSON payloads per resource collection
 ```
 
+## Browser for `--vulture-refresh` (optional)
+
+Only `--vulture-refresh` needs a browser. All other exports need only Node.js.
+
+Linux x86_64 (glibc 2.38 or later, with fontconfig and freetype installed):
+
+```bash
+curl -fsSLO https://github.com/austininseoul/ghl-export/releases/download/vulture-1.1.37/vulture-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/austininseoul/ghl-export/releases/download/vulture-1.1.37/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf vulture-linux-x86_64.tar.gz
+export VULTURE_BIN="$PWD/vulture-1.1.37-linux-x86_64/vulture"
+```
+
+macOS and other platforms: download [moli](https://github.com/lexmount/moli/releases/tag/v1.1.37), the open-source browser that Vulture is based on, and set `VULTURE_BIN` to its path.
+
+Then install `playwright-core` in your clone of this repository:
+
+```bash
+npm install --no-save playwright-core
+```
+
+If `playwright-core` is installed somewhere else, set `PLAYWRIGHT_CORE_PATH` to its `index.mjs`.
+
 ## PostgreSQL 16 Import
 
 Load the exported schema and data into an empty PostgreSQL 16 database:
@@ -152,7 +176,7 @@ console.log(manifest.records.total, manifest.sql.fkViolations);
 
 - Read-only only: `ghl-export` never creates, edits, sends, or deletes records in GoHighLevel.
 - Endpoints that return HTTP `403` (missing scope or plan tier) or `404` (feature disabled) are skipped and recorded in `export-audit.jsonl` without failing the run.
-- `--vulture-refresh` requires a host with headless Vulture and `playwright-core` installed (set `PLAYWRIGHT_CORE_PATH` to its `index.mjs` if it is not resolvable from this package); token-based exports (`--pit` or static `--session`) require only Node.js `>=22.13`.
+- `--vulture-refresh` requires Vulture or moli, and `playwright-core`. Token-based exports (`--pit` or static `--session`) require only Node.js `>=22.13`.
 
 ## License
 
