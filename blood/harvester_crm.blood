@@ -1,0 +1,564 @@
+namespace ghl_export
+
+pub fn harvest_crm(
+    mut client: ReadOnlyClient,
+    location_id: str,
+    mut ckpt: CheckpointStore,
+    resume: bool,
+    quiet: bool,
+) -> DomainHarvestResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let started_ms = now_ms()
+    let st = HarvesterState.new("crm")
+    let loc_enc = url_encode_component(location_id)
+
+    // 1. Location metadata
+    if hv_begin_task(mut ckpt, resume, "crm:location_meta", "crm", "location_meta") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:location_meta",
+            "/locations/$loc_enc",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            let loc_doc = match j_get(data, "location") {
+                .Some(loc) if j_is_obj(loc) => loc,
+                _ => data.clone(),
+            }
+            let loc_id_val = j_opt_str_field(loc_doc, "id") ?? location_id.clone()
+            let merged = j_obj_set(loc_doc, "id", j_str(loc_id_val))
+            let emitted_id = st.emit("location_meta", merged)
+            if j_opt_str_field(loc_doc, "logoUrl") is .Some(logo_url) {
+                if is_http_url(logo_url) {
+                    st.queue_media(
+                        MediaJob {
+                            url: logo_url.clone(),
+                            kind: "image",
+                            collection: .Some("location_meta"),
+                            record_id: emitted_id,
+                            field: .Some("logoUrl"),
+                            filename: .None,
+                        },
+                        true,
+                    )
+                }
+            }
+            st.record_done("crm:location_meta", hv_count_for(st, "location_meta"))
+        }
+    }
+
+    // 2. Users
+    if hv_begin_task(mut ckpt, resume, "crm:users", "crm", "users") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "crm:users", "/users/$qs", true, quiet)
+        if res is .Ok { data } {
+            let users = extract_array(data, ["users", "items", "data"])
+            for u in users {
+                let emitted_id = st.emit("users", u)
+                if j_opt_str_field(u, "profilePhoto") is .Some(photo) {
+                    if is_http_url(photo) {
+                        st.queue_media(
+                            MediaJob {
+                                url: photo.clone(),
+                                kind: "image",
+                                collection: .Some("users"),
+                                record_id: emitted_id,
+                                field: .Some("profilePhoto"),
+                                filename: .None,
+                            },
+                            true,
+                        )
+                    }
+                }
+            }
+            st.record_done("crm:users", hv_count_for(st, "users"))
+        }
+    }
+
+    // 3a. Tags
+    if hv_begin_task(mut ckpt, resume, "crm:tags", "crm", "tags") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:tags",
+            "/locations/$loc_enc/tags",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for tag in extract_array(data, ["tags", "items"]) {
+                let _ = st.emit("tags", tag)
+            }
+            st.record_done("crm:tags", hv_count_for(st, "tags"))
+        }
+    }
+
+    // 3b. Custom fields
+    if hv_begin_task(mut ckpt, resume, "crm:custom_fields", "crm", "custom_fields") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:custom_fields",
+            "/locations/$loc_enc/customFields",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for cf in extract_array(data, ["customFields", "fields", "items"]) {
+                let _ = st.emit("custom_fields", cf)
+            }
+            st.record_done("crm:custom_fields", hv_count_for(st, "custom_fields"))
+        }
+    }
+
+    // 3c. Custom values
+    if hv_begin_task(mut ckpt, resume, "crm:custom_values", "crm", "custom_values") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:custom_values",
+            "/locations/$loc_enc/customValues",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for cv in extract_array(data, ["customValues", "values", "items"]) {
+                let _ = st.emit("custom_values", cv)
+            }
+            st.record_done("crm:custom_values", hv_count_for(st, "custom_values"))
+        }
+    }
+
+    // 4. Custom objects + records
+    if hv_begin_task(mut ckpt, resume, "crm:custom_objects", "crm", "custom_objects") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:custom_objects",
+            "/objects/$qs",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            let objects = extract_array(data, ["objects", "schemas", "items"])
+            for obj in objects {
+                let _ = st.emit("custom_objects", obj)
+                let .Some(schema_key) = j_first_opt_str(obj, ["key", "objectKey", "schemaKey"]) else {
+                    continue
+                }
+                if schema_key == "contact" || schema_key == "opportunity" || schema_key == "business" {
+                    continue
+                }
+                let sk_enc = url_encode_component(schema_key)
+                let seen_rec_ids = Set.new<str>()
+                for page in 1u64..=HARVESTER_MAX_PAGES {
+                    let b = std.json.object()
+                    b.push("locationId", j_str(location_id))
+                    b.push("page", j_u64(page))
+                    b.push("pageLimit", j_u64(100u64))
+                    let body = b.finish()
+                    let r_res = safe_post(
+                        mut client,
+                        mut ckpt,
+                        mut st,
+                        "crm:custom_object_records:$schema_key",
+                        "/objects/$sk_enc/records/search",
+                        body,
+                        true,
+                        quiet,
+                    )
+                    let .Ok { data: r_data } = r_res else { break }
+                    let recs = extract_array(r_data, ["records", "items", "data"])
+                    let added: u64 = 0u64
+                    for rec in recs {
+                        let rid = normalize_exported_id(rec, "objrec")
+                        if !seen_rec_ids.insert(rid.clone()) {
+                            continue
+                        }
+                        added = added + 1u64
+                        let obj_key = j_opt_str_field(rec, "objectKey") ?? schema_key.clone()
+                        let with_id = j_obj_set(rec, "id", j_str(rid))
+                        let out = j_obj_set(with_id, "objectKey", j_str(obj_key))
+                        let _ = st.emit("custom_object_records", out)
+                    }
+                    if added == 0u64 || recs.len() < 100u64 {
+                        break
+                    }
+                }
+            }
+            st.record_done("crm:custom_objects", hv_count_for(st, "custom_objects"))
+        }
+    }
+
+    // 5. Businesses
+    if hv_begin_task(mut ckpt, resume, "crm:businesses", "crm", "businesses") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "crm:businesses", "/businesses/$qs", true, quiet)
+        if res is .Ok { data } {
+            for biz in extract_array(data, ["businesses", "items"]) {
+                let _ = st.emit("businesses", biz)
+            }
+            st.record_done("crm:businesses", hv_count_for(st, "businesses"))
+        }
+    }
+
+    // 6. Smart lists
+    if hv_begin_task(mut ckpt, resume, "crm:smart_lists", "crm", "smart_lists") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:smart_lists",
+            "/contacts/smart-lists$qs",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for sl in extract_array(data, ["smartLists", "lists", "items"]) {
+                let _ = st.emit("smart_lists", sl)
+            }
+            st.record_done("crm:smart_lists", hv_count_for(st, "smart_lists"))
+        }
+    }
+
+    // 7. Contacts (POST /contacts/search/2 with fallback GET /contacts/?locationId=&limit=100)
+    if hv_begin_task(mut ckpt, resume, "crm:contacts", "crm", "contacts") {
+        let contact_summaries: Vec<std.json.Value> = []
+        let seen_contact_list_ids = Set.new<str>()
+        let use_get_fallback: bool = false
+        let list_ok: bool = true
+
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let b = std.json.object()
+            b.push("locationId", j_str(location_id))
+            b.push("page", j_u64(page))
+            b.push("pageLimit", j_u64(100u64))
+            let body = b.finish()
+            match hv_raw_post(mut client, "/contacts/search/2", body) {
+                .Ok { data } => {
+                    let batch = extract_array(data, ["contacts", "items", "data"])
+                    let new_count: u64 = 0u64
+                    for c in batch {
+                        let .Some(cid) = j_first_opt_str(c, ["id", "_id"]) else { continue }
+                        if !seen_contact_list_ids.insert(move cid) {
+                            continue
+                        }
+                        contact_summaries.push(c.clone())
+                        new_count = new_count + 1u64
+                    }
+                    if new_count == 0u64 || batch.len() < 100u64 {
+                        break
+                    }
+                },
+                .HttpErr { status, message } => {
+                    if page == 1u64 && hv_is_fallback_status(status) {
+                        use_get_fallback = true
+                        break
+                    }
+                    let _ = hv_record_failure(
+                        mut ckpt,
+                        mut st,
+                        "crm:contacts:search",
+                        status,
+                        message,
+                        true,
+                    )
+                    if page == 1u64 {
+                        list_ok = false
+                    }
+                    break
+                },
+                .GuardErr { message } => {
+                    let _ = hv_record_failure(
+                        mut ckpt,
+                        mut st,
+                        "crm:contacts:search",
+                        0u16,
+                        message,
+                        true,
+                    )
+                    if page == 1u64 {
+                        list_ok = false
+                    }
+                    break
+                },
+            }
+        }
+
+        if use_get_fallback {
+            let start_after_id: str = ""
+            let start_after: str = ""
+            for page in 1u64..=HARVESTER_MAX_PAGES {
+                let qs = build_qs([
+                    ("locationId", location_id.clone()),
+                    ("limit", "100"),
+                    ("startAfterId", start_after_id.clone()),
+                    ("startAfter", start_after.clone()),
+                ])
+                let res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "crm:contacts:list",
+                    "/contacts/$qs",
+                    true,
+                    quiet,
+                )
+                let .Ok { data } = res else {
+                    if page == 1u64 {
+                        list_ok = false
+                    }
+                    break
+                }
+                let batch = extract_array(data, ["contacts", "items"])
+                let new_count: u64 = 0u64
+                for c in batch {
+                    let .Some(cid) = j_first_opt_str(c, ["id", "_id"]) else { continue }
+                    if !seen_contact_list_ids.insert(move cid) {
+                        continue
+                    }
+                    contact_summaries.push(c.clone())
+                    new_count = new_count + 1u64
+                }
+                let cursors = extract_meta_cursors(data)
+                let next_id = cursors.0.clone()
+                let next_after = cursors.1.clone()
+                if new_count == 0u64 || batch.len() < 100u64 || (next_id.is_empty() && next_after.is_empty()) {
+                    break
+                }
+                start_after_id = next_id
+                start_after = next_after
+            }
+        }
+
+        // Per-contact detail + notes + tasks
+        for summary in contact_summaries {
+            let .Some(cid) = j_first_opt_str(summary, ["id", "_id"]) else { continue }
+            let cid_enc = url_encode_component(cid)
+            let contact_doc = summary.clone()
+
+            let detail_res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "crm:contact:$cid",
+                "/contacts/$cid_enc",
+                true,
+                quiet,
+            )
+            if detail_res is .Ok { data } {
+                let d = match j_get(data, "contact") {
+                    .Some(sub) if j_is_obj(sub) => sub,
+                    _ => data.clone(),
+                }
+                if j_is_obj(d) {
+                    let merged = j_obj_merge(summary, d)
+                    let final_id = j_opt_str_field(d, "id") ?? cid.clone()
+                    contact_doc = j_obj_set(merged, "id", j_str(final_id))
+                }
+            }
+
+            let emitted_id = st.emit("contacts", contact_doc)
+            if j_opt_str_field(contact_doc, "profilePhoto") is .Some(photo) {
+                if is_http_url(photo) {
+                    st.queue_media(
+                        MediaJob {
+                            url: photo.clone(),
+                            kind: "image",
+                            collection: .Some("contacts"),
+                            record_id: emitted_id,
+                            field: .Some("profilePhoto"),
+                            filename: .None,
+                        },
+                        true,
+                    )
+                }
+            }
+
+            let notes_res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "crm:contact_notes:$cid",
+                "/contacts/$cid_enc/notes",
+                true,
+                quiet,
+            )
+            if notes_res is .Ok { data } {
+                for note in extract_array(data, ["notes", "items"]) {
+                    let n_cid = j_opt_str_field(note, "contactId") ?? cid.clone()
+                    let _ = st.emit("notes", j_obj_set(note, "contactId", j_str(n_cid)))
+                }
+            }
+
+            let tasks_res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "crm:contact_tasks:$cid",
+                "/contacts/$cid_enc/tasks",
+                true,
+                quiet,
+            )
+            if tasks_res is .Ok { data } {
+                for task in extract_array(data, ["tasks", "items"]) {
+                    let t_cid = j_opt_str_field(task, "contactId") ?? cid.clone()
+                    let _ = st.emit("tasks", j_obj_set(task, "contactId", j_str(t_cid)))
+                }
+            }
+        }
+
+        if list_ok {
+            st.record_done("crm:contacts", hv_count_for(st, "contacts"))
+        }
+    }
+
+    // 8. Pipelines
+    if hv_begin_task(mut ckpt, resume, "crm:pipelines", "crm", "pipelines") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "crm:pipelines",
+            "/opportunities/pipelines$qs",
+            true,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for p in extract_array(data, ["pipelines", "items"]) {
+                let _ = st.emit("pipelines", p)
+            }
+            st.record_done("crm:pipelines", hv_count_for(st, "pipelines"))
+        }
+    }
+
+    // 9. Opportunities (POST /opportunities/search with fallback GET /opportunities/search?location_id=)
+    if hv_begin_task(mut ckpt, resume, "crm:opportunities", "crm", "opportunities") {
+        let seen_opp_ids = Set.new<str>()
+        let opp_fallback: bool = false
+        let opp_ok: bool = true
+
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let b = std.json.object()
+            b.push("locationId", j_str(location_id))
+            b.push("limit", j_u64(100u64))
+            b.push("page", j_u64(page))
+            let body = b.finish()
+            match hv_raw_post(mut client, "/opportunities/search", body) {
+                .Ok { data } => {
+                    let batch = extract_array(data, ["opportunities", "items", "data"])
+                    let new_count: u64 = 0u64
+                    for opp in batch {
+                        let oid = normalize_exported_id(opp, "opp")
+                        if !seen_opp_ids.insert(oid.clone()) {
+                            continue
+                        }
+                        new_count = new_count + 1u64
+                        let _ = st.emit("opportunities", j_obj_set(opp, "id", j_str(oid)))
+                    }
+                    if new_count == 0u64 || batch.len() < 100u64 {
+                        break
+                    }
+                },
+                .HttpErr { status, message } => {
+                    if page == 1u64 && hv_is_fallback_status(status) {
+                        opp_fallback = true
+                        break
+                    }
+                    let _ = hv_record_failure(
+                        mut ckpt,
+                        mut st,
+                        "crm:opportunities:search",
+                        status,
+                        message,
+                        true,
+                    )
+                    if page == 1u64 {
+                        opp_ok = false
+                    }
+                    break
+                },
+                .GuardErr { message } => {
+                    let _ = hv_record_failure(
+                        mut ckpt,
+                        mut st,
+                        "crm:opportunities:search",
+                        0u16,
+                        message,
+                        true,
+                    )
+                    if page == 1u64 {
+                        opp_ok = false
+                    }
+                    break
+                },
+            }
+        }
+
+        if opp_fallback {
+            let start_after_id: str = ""
+            let start_after: str = ""
+            for page in 1u64..=HARVESTER_MAX_PAGES {
+                let qs = build_qs([
+                    ("location_id", location_id.clone()),
+                    ("limit", "100"),
+                    ("page", hv_u64_str(page)),
+                    ("startAfterId", start_after_id.clone()),
+                    ("startAfter", start_after.clone()),
+                ])
+                let res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "crm:opportunities:get",
+                    "/opportunities/search$qs",
+                    true,
+                    quiet,
+                )
+                let .Ok { data } = res else {
+                    if page == 1u64 {
+                        opp_ok = false
+                    }
+                    break
+                }
+                let batch = extract_array(data, ["opportunities", "items"])
+                let new_count: u64 = 0u64
+                for opp in batch {
+                    let oid = normalize_exported_id(opp, "opp")
+                    if !seen_opp_ids.insert(oid.clone()) {
+                        continue
+                    }
+                    new_count = new_count + 1u64
+                    let _ = st.emit("opportunities", j_obj_set(opp, "id", j_str(oid)))
+                }
+                let cursors = extract_meta_cursors(data)
+                let next_id = cursors.0.clone()
+                let next_after = cursors.1.clone()
+                if new_count == 0u64 || batch.len() < 100u64 {
+                    break
+                }
+                if !next_id.is_empty() {
+                    start_after_id = next_id
+                }
+                if !next_after.is_empty() {
+                    start_after = next_after
+                }
+            }
+        }
+
+        if opp_ok {
+            st.record_done("crm:opportunities", hv_count_for(st, "opportunities"))
+        }
+    }
+
+    HarvesterState.finish(move st, hv_elapsed_ms(started_ms))
+}

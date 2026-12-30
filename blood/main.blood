@@ -1,8 +1,521 @@
 namespace ghl_export
 
+pub struct CliOpts {
+    pub location_id: Option<str> = .None,
+    pub company_id: Option<str> = .None,
+    pub out_dir: Option<str> = .None,
+    pub base_url: str = DEFAULT_BASE_URL,
+    pub session_path: Option<str> = .None,
+    pub pit_token: Option<str> = .None,
+    pub api_version: str = DEFAULT_API_VERSION,
+    pub concurrency: u64 = 12u64,
+    pub skip_media: bool = false,
+    pub pg_dump: bool = true,
+    pub resume: bool = false,
+    pub vulture_refresh: bool = false,
+    pub verify: bool = false,
+    pub quiet: bool = false,
+    pub help: bool = false,
+}
+
+pub struct CliParseError {
+    pub message: str,
+}
+
+pub fn cli_usage() -> str {
+    let u = std.bytes.Bytes.with_capacity(1024u64)
+    u.push_str("Usage: ghl-export [options]\n\n")
+    u.push_str("Options:\n")
+    u.push_str("  --location <id>        GHL location ID (required unless present in --session)\n")
+    u.push_str("  --company <id>         GHL company/agency ID (default from --session or \"cmp_exported\")\n")
+    u.push_str("  --out <dir>            Output directory (required; created with mode 0700)\n")
+    u.push_str("  --base-url <url>       API base URL (default \"${DEFAULT_BASE_URL}\")\n")
+    u.push_str("  --session <file.json>  Lifted browser session JSON file\n")
+    u.push_str("  --pit <token>          Bearer PIT / OAuth token\n")
+    u.push_str("  --api-version <ver>    API Version header (default \"${DEFAULT_API_VERSION}\")\n")
+    u.push_str("  --concurrency <n>      Concurrent read-only requests (default 12)\n")
+    u.push_str("  --skip-media           Skip binary media downloads\n")
+    u.push_str("  --no-pg-dump           Skip Postgres SQL dump (enabled by default)\n")
+    u.push_str("  --resume               Skip already-completed checkpoint tasks\n")
+    u.push_str("  --vulture-refresh      Enable headless Vulture JWT refresh on 401\n")
+    u.push_str("  --verify               Reopen export.sqlite and verify 0 FK violations and table counts\n")
+    u.push_str("  --quiet                Suppress verbose per-resource progress lines\n")
+    u.push_str("  --help                 Show this help message\n")
+    u.to_str() ?? ""
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliOpts fails { CliParseError } {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i].clone()
+        match arg {
+            "--location" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --location" } }
+                i += 1u64
+                opts.location_id = .Some(args[i].clone())
+            },
+            "--company" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --company" } }
+                i += 1u64
+                opts.company_id = .Some(args[i].clone())
+            },
+            "--out" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --out" } }
+                i += 1u64
+                opts.out_dir = .Some(args[i].clone())
+            },
+            "--base-url" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --base-url" } }
+                i += 1u64
+                opts.base_url = args[i].clone()
+            },
+            "--session" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --session" } }
+                i += 1u64
+                opts.session_path = .Some(args[i].clone())
+            },
+            "--pit" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --pit" } }
+                i += 1u64
+                opts.pit_token = .Some(args[i].clone())
+            },
+            "--api-version" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --api-version" } }
+                i += 1u64
+                opts.api_version = args[i].clone()
+            },
+            "--concurrency" => {
+                if i + 1u64 >= n { fail CliParseError { message: "Missing value for --concurrency" } }
+                i += 1u64
+                let raw = args[i].clone()
+                let parsed: Option<u64> = try std.num.parse_u64(raw)
+                let .Some(val) = parsed else {
+                    fail CliParseError { message: "--concurrency must be a positive integer" }
+                }
+                if val < 1u64 {
+                    fail CliParseError { message: "--concurrency must be a positive integer" }
+                }
+                opts.concurrency = val
+            },
+            "--skip-media" => { opts.skip_media = true },
+            "--no-pg-dump" => { opts.pg_dump = false },
+            "--resume" => { opts.resume = true },
+            "--vulture-refresh" => { opts.vulture_refresh = true },
+            "--verify" => { opts.verify = true },
+            "--quiet" => { opts.quiet = true },
+            "--help" | "-h" => { opts.help = true },
+            _ => { fail CliParseError { message: "Unknown option: $arg" } },
+        }
+        i += 1u64
+    }
+    opts
+}
+
+priv fn read_session_meta(session_path: Option<str>) -> (Option<str>, Option<str>) needs { std.sys.Fs } fails { CliParseError } {
+    let .Some(path) = session_path else { return (.None, .None) }
+    if !(std.sys.Fs.exists(path) ?? false) { return (.None, .None) }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail CliParseError { message: "Failed to read session metadata from $path" },
+    }
+    let .Some(parsed) = j_parse(raw) else {
+        fail CliParseError { message: "Failed to read session metadata from $path: invalid JSON" }
+    }
+    let loc = j_first_opt_str(parsed, ["locationId", "location_id", "activeLocationId"])
+    let cmp = j_first_opt_str(parsed, ["companyId", "company_id"])
+    (loc, cmp)
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") && out.len() > 1u64 {
+        out = out[0..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+priv fn resolve_out_dir(raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if raw.starts_with("/") {
+        return std.path.normalize(raw)
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let joined = std.path.join(cwd, raw)
+    std.path.normalize(joined)
+}
+
+priv fn audit_stats_to_json(s: AuditStats, audit_log_path: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("totalRequests", j_u64(s.total_requests))
+    o.push("okRequests", j_u64(s.ok_requests))
+    o.push("forbiddenCount", j_u64(s.forbidden_count))
+    o.push("notFoundCount", j_u64(s.not_found_count))
+    o.push("mutatingRequests", j_u64(s.mutating_requests))
+    o.push("blockedCount", j_u64(s.blocked_count))
+    o.push("errors", j_u64(s.error_count))
+    o.push("retries", j_u64(s.retries))
+    o.push("bytesReceived", j_u64(s.bytes_received))
+    o.push("auditLogPath", j_str(audit_log_path))
+    o.finish()
+}
+
+priv fn log_info(quiet: bool, msg: str) needs { std.sys.Stdio } {
+    if !quiet {
+        std.sys.Stdio.eprintln("[ghl-export] $msg")
+    }
+}
+
+priv fn map_counts_to_json(counts: Map<str, u64>) -> std.json.Value {
+    let o = std.json.object()
+    for k in counts.keys_view() {
+        if counts.get_view(k) is .Some(v) {
+            o.push(k, j_u64(v))
+        }
+    }
+    o.finish()
+}
+
+priv fn domain_result_to_json(res: DomainHarvestResult) -> std.json.Value {
+    let o = std.json.object()
+    o.push("counts", map_counts_to_json(res.counts))
+    let total_recs: u64 = 0u64
+    for k in res.counts.keys_view() {
+        if res.counts.get_view(k) is .Some(v) { total_recs += v }
+    }
+    o.push("records", j_u64(total_recs))
+    o.push("mediaQueued", j_u64(res.media_queue.len()))
+    let forb: Vec<std.json.Value> = []
+    for f in res.forbidden {
+        let fo = std.json.object()
+        fo.push("domain", j_str(f.domain))
+        fo.push("taskKey", j_str(f.task_key))
+        fo.push("status", j_u64(f.status.to_u64()))
+        forb.push(fo.finish())
+    }
+    o.push("forbiddenEndpoints", j_list(move forb))
+    let errs: Vec<std.json.Value> = []
+    for e in res.errors {
+        let eo = std.json.object()
+        eo.push("domain", j_str(e.domain))
+        eo.push("taskKey", j_str(e.task_key))
+        eo.push("status", j_u64(e.status.to_u64()))
+        eo.push("message", j_str(e.message))
+        errs.push(eo.finish())
+    }
+    o.push("errors", j_list(move errs))
+    o.push("durationMs", j_u64(res.duration_ms))
+    o.finish()
+}
+
+pub struct RunOutcome {
+    pub summary_json: std.json.Value,
+    pub ok: bool,
+}
+
+pub fn run_ghl_export(opts: CliOpts) -> RunOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { CliParseError, std.sys.IoError, bsqlite.Error } {
+    let started_at = now_iso()
+    let started_ms = now_ms()
+
+    let (sess_loc, sess_cmp) = read_session_meta(opts.session_path.clone())?
+    let auth_probe = AuthKeeper.create(
+        opts.session_path.clone(),
+        opts.pit_token.clone(),
+        opts.api_version.clone(),
+        opts.location_id.clone(),
+        opts.vulture_refresh,
+    )
+
+    let location_id_opt: Option<str> = match opts.location_id.clone() {
+        .Some(v) => .Some(v),
+        .None => match sess_loc {
+            .Some(v) => .Some(v),
+            .None => auth_probe.get_location_id(),
+        },
+    }
+    let .Some(location_id) = location_id_opt else {
+        fail CliParseError { message: "--location <id> is required (or must be present in --session)" }
+    }
+
+    let .Some(raw_out_dir) = opts.out_dir.clone() else {
+        fail CliParseError { message: "--out <dir> is required" }
+    }
+
+    let company_id: str = match opts.company_id.clone() {
+        .Some(v) => v,
+        .None => match sess_cmp {
+            .Some(v) => v,
+            .None => auth_probe.get_company_id() ?? "cmp_exported",
+        },
+    }
+
+    let base_url = trim_trailing_slashes(opts.base_url)
+    let out_dir = resolve_out_dir(raw_out_dir)
+    ensure_private_dir(out_dir)?
+
+    let audit_log_path = std.path.join(out_dir, "export-audit.jsonl")
+    let checkpoint_db_path = std.path.join(out_dir, "checkpoint.sqlite")
+    let export_sqlite_path = std.path.join(out_dir, "export.sqlite")
+
+    let auth = AuthKeeper.create(
+        opts.session_path.clone(),
+        opts.pit_token.clone(),
+        opts.api_version.clone(),
+        .Some(location_id.clone()),
+        opts.vulture_refresh,
+    )
+    let client = ReadOnlyClient.create(base_url.clone(), auth, opts.concurrency, .Some(audit_log_path.clone()))
+
+    let ckpt = CheckpointStore.open(checkpoint_db_path)?
+    defer CheckpointStore.close(move ckpt)
+
+    log_info(opts.quiet, "Starting read-only export for location=$location_id company=$company_id -> $out_dir")
+
+    let domain_results: Vec<DomainHarvestResult> = []
+    domain_results.push(harvest_crm(mut client, location_id.clone(), mut ckpt, opts.resume, opts.quiet))
+    domain_results.push(harvest_comms(mut client, location_id.clone(), mut ckpt, opts.resume, opts.quiet))
+    domain_results.push(harvest_automation_sites(mut client, location_id.clone(), mut ckpt, opts.resume, opts.quiet))
+    domain_results.push(harvest_commerce_agency(mut client, location_id.clone(), .Some(company_id.clone()), mut ckpt, opts.resume, opts.quiet))
+
+    let total_records: u64 = 0u64
+    let record_counts = Map.new<str, u64>()
+    let media_queue: Vec<MediaJob> = []
+    let domains_json = std.json.object()
+    let total_forbidden: u64 = 0u64
+    let total_errors: u64 = 0u64
+    let media_downloaded: u64 = 0u64
+    let media_deduped: u64 = 0u64
+    let media_failed: u64 = 0u64
+    let media_bytes: u64 = 0u64
+    let pg_json: std.json.Value = j_null()
+    let sql_section: std.json.Value = j_null()
+    let fk_violations_writer: u64 = 0u64
+
+    {
+        let writer = ExportWriter.open(out_dir.clone(), location_id.clone(), company_id.clone())?
+        defer ExportWriter.close(move writer)
+
+        let raw_buffers = Map.new<str, str>()
+        let pending_done: Vec<CompletedTask> = []
+
+        writer.db.exec("BEGIN;")?
+        let write_res: Result<(), bsqlite.Error> = try {
+            for dres in move domain_results {
+                total_forbidden += dres.forbidden.len()
+                total_errors += dres.errors.len()
+                domains_json.push(dres.domain.clone(), domain_result_to_json(dres))
+                let DomainHarvestResult { domain: _, counts: _, records, media_queue: mq, completed_tasks: ct, forbidden: _, errors: _, duration_ms: _ } = move dres
+                for rec in move records {
+                    if writer.write_record(rec.collection, rec.doc)? is .Some(stored) {
+                        let line = "${j_encode(stored)}\n"
+                        let prev_buf = raw_buffers.get(rec.collection) ?? ""
+                        prev_buf.push(line)
+                        raw_buffers.insert(rec.collection.clone(), move prev_buf)
+                    }
+                    total_records += 1u64
+                    let prev = record_counts.get(rec.collection) ?? 0u64
+                    record_counts.insert(rec.collection.clone(), prev + 1u64)
+                }
+                for mj in move mq {
+                    media_queue.push(move mj)
+                }
+                for t in move ct {
+                    pending_done.push(move t)
+                }
+            }
+            writer.ensure_principals(writer.last_location_meta.clone())?
+            writer.db.exec("COMMIT;")?
+        }
+        match write_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                let _ = try { writer.db.exec("ROLLBACK;")? }
+                fail e
+            },
+        }
+
+        // Flush raw JSONL and commit checkpoints only after export.sqlite COMMIT succeeds.
+        for col in raw_buffers.keys_view() {
+            if raw_buffers.get_view(col) is .Some(buf_view) {
+                let raw_file = std.path.join(writer.raw_dir, "$col.jsonl")
+                append_text_file(raw_file, buf_view.to_owned())
+            }
+        }
+        for t in pending_done {
+            ckpt.mark_done(t.task_key, .Some(t.row_count))
+        }
+
+        if !opts.skip_media && !media_queue.is_empty() {
+            log_info(opts.quiet, "Downloading ${media_queue.len()} queued media asset(s)...")
+            let mres = download_queued_media(mut client, media_queue, out_dir.clone(), opts.concurrency, opts.quiet)
+            media_downloaded = mres.downloaded
+            media_deduped = mres.deduped
+            media_failed = mres.failed
+            media_bytes = mres.total_bytes
+            if mres.url_to_local.len() > 0u64 {
+                writer.db.exec("BEGIN;")?
+                let att_res: Result<(), bsqlite.Error> = try {
+                    let _ = writer.attach_local_media(mres.url_to_local)?
+                    writer.db.exec("COMMIT;")?
+                }
+                match att_res {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        let _ = try { writer.db.exec("ROLLBACK;")? }
+                        fail e
+                    },
+                }
+            }
+        }
+
+        pg_json = if opts.pg_dump {
+            log_info(opts.quiet, "Exporting PostgreSQL bundle (postgres/schema.sql + postgres/data.sql)")
+            let pgr = export_postgres_bundle(mut writer.db, out_dir.clone())?
+            let po = std.json.object()
+            po.push("schemaPath", j_str(pgr.schema_path))
+            po.push("dataPath", j_str(pgr.data_path))
+            po.push("tablesExported", j_u64(pgr.tables_exported))
+            po.push("rowsExported", j_u64(pgr.rows_exported))
+            po.push("bytes", j_u64(pgr.bytes))
+            po.finish()
+        } else {
+            let po = std.json.object()
+            po.push("skipped", j_bool(true))
+            po.finish()
+        }
+
+        let (ss, fkv) = writer.build_sql_section()?
+        sql_section = ss
+        fk_violations_writer = fkv
+    }
+
+    let fk_violations_count = fk_violations_writer
+    let verify_json: std.json.Value = if opts.verify {
+        log_info(opts.quiet, "Verifying exported SQLite database at $export_sqlite_path")
+        let vdb = ExportDb.open_readonly(export_sqlite_path)?
+        defer ExportDb.close(move vdb)
+        let violations = vdb.fk_check()
+        if !violations.is_empty() {
+            fk_violations_count = violations.len()
+            fail CliParseError { message: "Verification failed: ${violations.len()} foreign key violation(s) detected" }
+        }
+        let (tbl_cnt, _, _, _) = inspect_schema_summary(mut vdb)
+        let vo = std.json.object()
+        vo.push("ok", j_bool(true))
+        vo.push("fkViolations", j_u64(0u64))
+        vo.push("tableCount", j_u64(tbl_cnt))
+        vo.push("contacts", j_i64(vdb.doc_count("contacts")))
+        vo.push("opportunities", j_i64(vdb.doc_count("opportunities")))
+        vo.push("pipelines", j_i64(vdb.doc_count("pipelines")))
+        vo.push("conversations", j_i64(vdb.doc_count("conversations")))
+        vo.push("workflows", j_i64(vdb.doc_count("workflows")))
+        vo.push("forms", j_i64(vdb.doc_count("forms")))
+        vo.push("invoices", j_i64(vdb.doc_count("invoices")))
+        vo.finish()
+    } else {
+        j_null()
+    }
+
+    let audit_stats = client.get_stats()
+    let finished_at = now_iso()
+    let finished_ms = now_ms()
+    let duration_ms = if finished_ms >= started_ms { (finished_ms - started_ms).to_u64() } else { 0u64 }
+
+    let media_obj = std.json.object()
+    media_obj.push("downloaded", j_u64(media_downloaded))
+    media_obj.push("deduped", j_u64(media_deduped))
+    media_obj.push("failed", j_u64(media_failed))
+    media_obj.push("totalBytes", j_u64(media_bytes))
+    media_obj.push("skipped", j_bool(opts.skip_media))
+
+    let records_obj = std.json.object()
+    records_obj.push("total", j_u64(total_records))
+    records_obj.push("byCollection", map_counts_to_json(record_counts.clone()))
+
+    let harvest_obj = std.json.object()
+    harvest_obj.push("domains", domains_json.finish())
+    harvest_obj.push("forbiddenCount", j_u64(total_forbidden))
+    harvest_obj.push("errorCount", j_u64(total_errors))
+
+    let manifest = std.json.object()
+    manifest.push("version", j_str(EXPORTER_VERSION))
+    manifest.push("exporterVersion", j_str(EXPORTER_VERSION))
+    manifest.push("exportedAt", j_str(finished_at.clone()))
+    manifest.push("startedAt", j_str(started_at))
+    manifest.push("finishedAt", j_str(finished_at))
+    manifest.push("durationMs", j_u64(duration_ms))
+    manifest.push("locationId", j_str(location_id.clone()))
+    manifest.push("companyId", j_str(company_id.clone()))
+    manifest.push("baseUrl", j_str(base_url))
+    manifest.push("outputDir", j_str(out_dir.clone()))
+    manifest.push("records", records_obj.finish())
+    manifest.push("harvest", harvest_obj.finish())
+    manifest.push("media", media_obj.finish())
+    manifest.push("audit", audit_stats_to_json(audit_stats, audit_log_path))
+    manifest.push("sql", sql_section)
+    manifest.push("postgres", pg_json)
+    manifest.push("verify", verify_json)
+
+    let manifest_path = std.path.join(out_dir, "manifest.json")
+    let manifest_text = "${j_encode_pretty(manifest.finish())}\n"
+    write_atomic_private(manifest_path, manifest_text)?
+
+    let is_ok = audit_stats.mutating_requests == 0u64 && fk_violations_count == 0u64
+    let summary = std.json.object()
+    summary.push("ok", j_bool(is_ok))
+    summary.push("locationId", j_str(location_id))
+    summary.push("companyId", j_str(company_id))
+    summary.push("records", map_counts_to_json(record_counts))
+    summary.push("totalRecords", j_u64(total_records))
+    summary.push("mediaDownloaded", j_u64(media_downloaded))
+    summary.push("mutatingRequests", j_u64(audit_stats.mutating_requests))
+    summary.push("blockedRequests", j_u64(audit_stats.blocked_count))
+    summary.push("fkViolations", j_u64(fk_violations_count))
+    summary.push("durationMs", j_u64(duration_ms))
+    summary.push("outputDir", j_str(out_dir))
+
+    RunOutcome { summary_json: summary.finish(), ok: is_ok }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let _ = try { std.sys.Stdio.write_out("ghl-export scaffold\n")? }
+        let args = std.os.args()
+        let parsed: Result<CliOpts, CliParseError> = try { parse_cli_args(args)? }
+        let opts = match parsed {
+            .Ok(o) => o,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Error: ${e.message}\n")
+                std.sys.Stdio.eprintln(cli_usage())
+                return 1u8
+            },
+        }
+        if opts.help {
+            let _ = try { std.sys.Stdio.write_out(cli_usage())? }
+            return 0u8
+        }
+        let allow_http = ascii_lower(opts.base_url.trim()).starts_with("http://")
+        let rcfg = http.ClientReactorConfig.default()
+            .with_allow_http(allow_http)
+            .with_allow_private_ips(allow_http)
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(rcfg) } {
+            let res: RunOutcome = try {
+                run_ghl_export(opts)?
+            } catch {
+                CliParseError { message } => {
+                    std.sys.Stdio.eprintln("[ghl-export] FAILED: $message")
+                    return 1u8
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("[ghl-export] FAILED: filesystem I/O error")
+                    return 1u8
+                },
+                e => {
+                    std.sys.Stdio.eprintln("[ghl-export] FAILED: SQLite database error (${std.text.show(e)})")
+                    return 1u8
+                },
+            }
+            let out_line = "${j_encode_pretty(res.summary_json)}\n"
+            let _ = try { std.sys.Stdio.write_out(out_line)? }
+            if res.ok { 0u8 } else { 1u8 }
+        }
     }
-    0u8
 }

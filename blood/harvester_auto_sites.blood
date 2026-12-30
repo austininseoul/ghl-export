@@ -1,0 +1,633 @@
+namespace ghl_export
+
+priv fn auto_download_workflow_file(
+    mut client: ReadOnlyClient,
+    file_url: str,
+) -> Option<std.json.Value> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(client.download_binary(file_url)?)
+    } catch {
+        ReadOnlyViolation { .. } => .None,
+        ClientReqError { .. } => .None,
+    }
+    let .Some(resp) = move resp_opt else { return .None }
+    let HttpResponse { ok, status: _, data, raw_text, body, content_type: _, url: _ } = move resp
+    if !ok {
+        return .None
+    }
+    if !body.is_empty() {
+        if (try std.bytes.to_str(body.view_of())) is .Ok(text) {
+            match j_parse(text) {
+                .Some(parsed) => return .Some(parsed),
+                .None => (),
+            }
+        }
+    }
+    if !raw_text.is_empty() {
+        match j_parse(raw_text) {
+            .Some(parsed) => return .Some(parsed),
+            .None => (),
+        }
+    }
+    if j_is_obj(data) || j_is_list(data) {
+        return .Some(data)
+    }
+    .None
+}
+
+priv fn auto_normalize_workflow_graph(wf_doc: std.json.Value) -> std.json.Value {
+    if !j_list_field(wf_doc, "nodes").is_empty() {
+        return wf_doc.clone()
+    }
+    let wd_opt: Option<std.json.Value> = match j_get(wf_doc, "workflowData") {
+        .Some(v) if j_is_obj(v) => .Some(v),
+        _ => match j_get(wf_doc, "workflowFileJson") {
+            .Some(v) if j_is_obj(v) => .Some(v),
+            _ => .None,
+        },
+    }
+    let .Some(wd) = wd_opt else { return wf_doc.clone() }
+    let templates = j_list_field(wd, "templates")
+    if templates.is_empty() {
+        return wf_doc.clone()
+    }
+
+    // Stable insertion sort by step.order ascending
+    let order_idx: Vec<u64> = []
+    for i in 0u64..templates.len() {
+        order_idx.push(i)
+    }
+    let n = order_idx.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_idx = order_idx[i]
+        let key_ord = j_f64_field(templates[key_idx], "order", 0.0f64)
+        let j: u64 = i
+        while j > 0u64 {
+            let prev_idx = order_idx[j - 1u64]
+            let prev_ord = j_f64_field(templates[prev_idx], "order", 0.0f64)
+            if prev_ord > key_ord {
+                order_idx[j] = prev_idx
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        order_idx[j] = key_idx
+        i = i + 1u64
+    }
+
+    let nodes: Vec<std.json.Value> = []
+    let edges: Vec<std.json.Value> = []
+    let triggers: Vec<std.json.Value> = []
+    let actions: Vec<std.json.Value> = []
+    let y: i64 = 40i64
+    let prev_id: Option<str> = .None
+
+    for idx in 0u64..order_idx.len() {
+        let step = templates[order_idx[idx]].clone()
+        let sid = j_opt_str_field(step, "id") ?? "step_$idx"
+        let stype = ascii_lower(j_first_str(step, ["type", "actionType", "templateType"], "action"))
+        let is_trigger = idx == 0u64 && (stype.contains("trigger") || j_bool_int(step, "isTrigger", 0i64) != 0i64)
+        let ntype: str = if is_trigger {
+            "trigger"
+        } else if stype.contains("wait") || stype.contains("drip") {
+            "wait"
+        } else if stype.contains("if")
+            || stype.contains("condition")
+            || stype.contains("branch")
+            || stype.contains("split")
+        {
+            "condition"
+        } else {
+            "action"
+        }
+
+        let attr_name: Option<str> = match j_get(step, "attributes") {
+            .Some(a) => j_opt_str_field(a, "name"),
+            .None => .None,
+        }
+        let label: str = match j_first_opt_str(step, ["name", "title"]) {
+            .Some(s) => s,
+            .None => match move attr_name {
+                .Some(s) => s,
+                .None => j_opt_str_field(step, "type") ?? "Step ${idx + 1u64}",
+            },
+        }
+        let config = match j_get(step, "attributes") {
+            .Some(a) if !j_is_null(a) => a,
+            _ => step.clone(),
+        }
+
+        if is_trigger {
+            triggers.push(step.clone())
+        } else {
+            actions.push(step.clone())
+        }
+
+        let pos_b = std.json.object()
+        pos_b.push("x", j_i64(260i64))
+        pos_b.push("y", j_i64(y))
+        let pos = pos_b.finish()
+
+        let data_b = std.json.object()
+        data_b.push("label", j_str(label))
+        data_b.push("nodeType", j_str(ntype))
+        data_b.push("actionType", j_str(stype))
+        data_b.push("config", config)
+        let node_data = data_b.finish()
+
+        let node_b = std.json.object()
+        node_b.push("id", j_str(sid))
+        node_b.push("type", j_str(ntype))
+        node_b.push("label", j_str(label))
+        node_b.push("actionType", j_str(stype))
+        node_b.push("config", config)
+        node_b.push("position", pos)
+        node_b.push("data", node_data)
+        nodes.push(node_b.finish())
+
+        if prev_id is .Some(pid) {
+            let edge_b = std.json.object()
+            edge_b.push("id", j_str("e_${pid}_${sid}"))
+            edge_b.push("source", j_str(pid))
+            edge_b.push("target", j_str(sid))
+            edge_b.push("type", j_str("ghlPlus"))
+            edges.push(edge_b.finish())
+        }
+
+        prev_id = .Some(sid)
+        y = y + 125i64
+    }
+
+    let out = j_obj_set(wf_doc, "triggers", j_list(move triggers))
+    out = j_obj_set(out, "actions", j_list(move actions))
+    out = j_obj_set(out, "nodes", j_list(move nodes))
+    j_obj_set(out, "edges", j_list(move edges))
+}
+
+pub fn harvest_automation_sites(
+    mut client: ReadOnlyClient,
+    location_id: str,
+    mut ckpt: CheckpointStore,
+    resume: bool,
+    quiet: bool,
+) -> DomainHarvestResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let started_ms = now_ms()
+    let st = HarvesterState.new("automation-sites")
+    let loc_enc = url_encode_component(location_id)
+
+    // 1. Workflows (list + per-workflow detail + fileUrl + ReactFlow normalization)
+    if hv_begin_task(mut ckpt, resume, "auto:workflows", "automation-sites", "workflows") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "auto:workflows", "/workflows/$qs", false, quiet)
+        if res is .Ok { data } {
+            let workflows = extract_array(data, ["workflows", "items", "data"])
+            for wf in workflows {
+                let full = wf.clone()
+                if j_first_opt_str(wf, ["id", "_id"]) is .Some(wid) {
+                    let wid_enc = url_encode_component(wid)
+                    let detail_res = safe_get(
+                        mut client,
+                        mut ckpt,
+                        mut st,
+                        "auto:workflow_detail:$wid",
+                        "/workflow/$loc_enc/$wid_enc",
+                        false,
+                        quiet,
+                    )
+                    let final_detail = match move detail_res {
+                        .Ok { data: d } => SafeResp.Ok { data: d },
+                        _ => safe_get(
+                            mut client,
+                            mut ckpt,
+                            mut st,
+                            "auto:workflow_detail_alt:$wid",
+                            "/workflows/$wid_enc$qs",
+                            false,
+                            quiet,
+                        ),
+                    }
+                    if final_detail is .Ok { data: d_raw } {
+                        if j_is_obj(d_raw) {
+                            let d = match j_get(d_raw, "workflow") {
+                                .Some(sub) if j_is_obj(sub) => sub,
+                                _ => d_raw.clone(),
+                            }
+                            if j_is_obj(d) {
+                                full = j_obj_set(j_obj_merge(wf, d), "id", j_str(wid))
+                            }
+                        }
+                    }
+                    if j_opt_str_field(full, "fileUrl") is .Some(file_url) {
+                        if is_http_url(file_url) {
+                            if auto_download_workflow_file(mut client, file_url) is .Some(wf_json) {
+                                full = j_obj_set(full, "workflowFileJson", wf_json)
+                            }
+                        }
+                    }
+                    full = auto_normalize_workflow_graph(full)
+                }
+                let _ = st.emit("workflows", full)
+            }
+            st.record_done("auto:workflows", hv_count_for(st, "workflows"))
+        }
+    }
+
+    // 2. Campaigns
+    if hv_begin_task(mut ckpt, resume, "auto:campaigns", "automation-sites", "automation_campaigns") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "auto:campaigns", "/campaigns/$qs", false, quiet)
+        if res is .Ok { data } {
+            for camp in extract_array(data, ["campaigns", "items"]) {
+                let _ = st.emit("automation_campaigns", camp)
+            }
+            st.record_done("auto:campaigns", hv_count_for(st, "automation_campaigns"))
+        }
+    }
+
+    // 3. Funnels + per-funnel detail + pages + asset URLs
+    if hv_begin_task(mut ckpt, resume, "sites:funnels", "automation-sites", "funnels") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "sites:funnels",
+            "/funnels/funnel/list$qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for fn_doc in extract_array(data, ["funnels", "items", "data"]) {
+                let full = fn_doc.clone()
+                if j_first_opt_str(fn_doc, ["id", "_id"]) is .Some(fn_id) {
+                    let fn_enc = url_encode_component(fn_id)
+                    let detail_res = safe_get(
+                        mut client,
+                        mut ckpt,
+                        mut st,
+                        "sites:funnel_detail:$fn_id",
+                        "/funnels/funnel/$fn_enc$qs",
+                        false,
+                        quiet,
+                    )
+                    if detail_res is .Ok { data: d_raw } {
+                        if j_is_obj(d_raw) {
+                            let d = match j_get(d_raw, "funnel") {
+                                .Some(sub) if j_is_obj(sub) => sub,
+                                _ => d_raw.clone(),
+                            }
+                            if j_is_obj(d) {
+                                let final_id = j_opt_str_field(d, "id") ?? fn_id.clone()
+                                full = j_obj_set(j_obj_merge(fn_doc, d), "id", j_str(final_id))
+                            }
+                        }
+                    }
+
+                    let pages: Vec<std.json.Value> = []
+                    let seen_page_ids = Set.new<str>()
+                    for page in 0u64..HARVESTER_MAX_PAGES {
+                        let offset = page * 100u64
+                        let p_qs = build_qs([
+                            ("funnelId", fn_id.clone()),
+                            ("locationId", location_id.clone()),
+                            ("limit", "100"),
+                            ("offset", hv_u64_str(offset)),
+                        ])
+                        let p_res = safe_get(
+                            mut client,
+                            mut ckpt,
+                            mut st,
+                            "sites:funnel_pages:$fn_id",
+                            "/funnels/page$p_qs",
+                            false,
+                            quiet,
+                        )
+                        let .Ok { data: p_data } = p_res else { break }
+                        let batch = extract_array(p_data, ["pages", "items", "data"])
+                        let added: u64 = 0u64
+                        for p in batch {
+                            let pid = normalize_exported_id(p, "page")
+                            if !seen_page_ids.insert(move pid) {
+                                continue
+                            }
+                            pages.push(p.clone())
+                            added = added + 1u64
+                        }
+                        if added == 0u64 || batch.len() < 100u64 {
+                            break
+                        }
+                    }
+                    if !pages.is_empty() {
+                        full = j_obj_set(full, "pages", j_list(move pages))
+                    }
+                }
+
+                let emitted_id = st.emit("funnels", full)
+                let asset_urls = Set.new<str>()
+                collect_asset_urls(full, mut asset_urls, 0u64)
+                for url in asset_urls.items() {
+                    st.queue_media(
+                        MediaJob {
+                            url: url.clone(),
+                            kind: "asset",
+                            collection: .Some("funnels"),
+                            record_id: emitted_id.clone(),
+                            field: .Some("assets"),
+                            filename: .None,
+                        },
+                        true,
+                    )
+                }
+            }
+            st.record_done("sites:funnels", hv_count_for(st, "funnels"))
+        }
+    }
+
+    // 4a. Forms
+    if hv_begin_task(mut ckpt, resume, "sites:forms", "automation-sites", "forms") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "sites:forms", "/forms/$qs", false, quiet)
+        if res is .Ok { data } {
+            for form in extract_array(data, ["forms", "items"]) {
+                let _ = st.emit("forms", form)
+            }
+            st.record_done("sites:forms", hv_count_for(st, "forms"))
+        }
+    }
+
+    // 4b. Form submissions
+    if hv_begin_task(mut ckpt, resume, "sites:form_submissions", "automation-sites", "form_submissions") {
+        let seen_sub_ids = Set.new<str>()
+        let sub_ok: bool = true
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("limit", "100"),
+                ("page", hv_u64_str(page)),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "sites:form_submissions",
+                "/forms/submissions$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 1u64 {
+                    sub_ok = false
+                }
+                break
+            }
+            let batch = extract_array(data, ["submissions", "items", "data"])
+            let added: u64 = 0u64
+            for sub in batch {
+                let sid = normalize_exported_id(sub, "fsub")
+                if !seen_sub_ids.insert(sid.clone()) {
+                    continue
+                }
+                added = added + 1u64
+                let _ = st.emit("form_submissions", j_obj_set(sub, "id", j_str(sid)))
+            }
+            if added == 0u64 || batch.len() < 100u64 {
+                break
+            }
+        }
+        if sub_ok {
+            st.record_done("sites:form_submissions", hv_count_for(st, "form_submissions"))
+        }
+    }
+
+    // 5a. Surveys
+    if hv_begin_task(mut ckpt, resume, "sites:surveys", "automation-sites", "surveys") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "sites:surveys", "/surveys/$qs", false, quiet)
+        if res is .Ok { data } {
+            for survey in extract_array(data, ["surveys", "items"]) {
+                let _ = st.emit("surveys", survey)
+            }
+            st.record_done("sites:surveys", hv_count_for(st, "surveys"))
+        }
+    }
+
+    // 5b. Survey submissions
+    if hv_begin_task(mut ckpt, resume, "sites:survey_submissions", "automation-sites", "survey_submissions") {
+        let seen_sub_ids = Set.new<str>()
+        let sub_ok: bool = true
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("limit", "100"),
+                ("page", hv_u64_str(page)),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "sites:survey_submissions",
+                "/surveys/submissions$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 1u64 {
+                    sub_ok = false
+                }
+                break
+            }
+            let batch = extract_array(data, ["submissions", "items", "data"])
+            let added: u64 = 0u64
+            for sub in batch {
+                let sid = normalize_exported_id(sub, "ssub")
+                if !seen_sub_ids.insert(sid.clone()) {
+                    continue
+                }
+                added = added + 1u64
+                let _ = st.emit("survey_submissions", j_obj_set(sub, "id", j_str(sid)))
+            }
+            if added == 0u64 || batch.len() < 100u64 {
+                break
+            }
+        }
+        if sub_ok {
+            st.record_done("sites:survey_submissions", hv_count_for(st, "survey_submissions"))
+        }
+    }
+
+    // 6. Blogs + Blog Posts
+    if hv_begin_task(mut ckpt, resume, "sites:blogs", "automation-sites", "blogs") {
+        let blogs: Vec<std.json.Value> = []
+        let seen_blog_ids = Set.new<str>()
+        let blogs_ok: bool = true
+        for page in 0u64..HARVESTER_MAX_PAGES {
+            let skip = page * 50u64
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("skip", hv_u64_str(skip)),
+                ("limit", "50"),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "sites:blogs",
+                "/blogs/site/all$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 0u64 {
+                    blogs_ok = false
+                }
+                break
+            }
+            let batch = extract_array(data, ["blogs", "data", "items"])
+            let added: u64 = 0u64
+            for b in batch {
+                let bid = normalize_exported_id(b, "blog")
+                if !seen_blog_ids.insert(bid.clone()) {
+                    continue
+                }
+                blogs.push(b.clone())
+                let _ = st.emit("blogs", j_obj_set(b, "id", j_str(bid)))
+                added = added + 1u64
+            }
+            if added == 0u64 || batch.len() < 50u64 {
+                break
+            }
+        }
+
+        for blog in blogs {
+            let .Some(blog_id) = j_first_opt_str(blog, ["id", "_id"]) else { continue }
+            let seen_post_ids = Set.new<str>()
+            for page in 0u64..HARVESTER_MAX_PAGES {
+                let offset = page * 50u64
+                let p_qs = build_qs([
+                    ("locationId", location_id.clone()),
+                    ("blogId", blog_id.clone()),
+                    ("limit", "50"),
+                    ("offset", hv_u64_str(offset)),
+                ])
+                let p_res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "sites:blog_posts:$blog_id",
+                    "/blogs/posts/all$p_qs",
+                    false,
+                    quiet,
+                )
+                let .Ok { data: p_data } = p_res else { break }
+                let batch = extract_array(p_data, ["posts", "blogs", "data", "items"])
+                let added: u64 = 0u64
+                for post in batch {
+                    let pid = normalize_exported_id(post, "bpost")
+                    if !seen_post_ids.insert(pid.clone()) {
+                        continue
+                    }
+                    added = added + 1u64
+                    let p_blog_id = j_opt_str_field(post, "blogId") ?? blog_id.clone()
+                    let with_id = j_obj_set(post, "id", j_str(pid))
+                    let out = j_obj_set(with_id, "blogId", j_str(p_blog_id))
+                    let emitted_id = st.emit("blog_posts", out)
+                    if j_opt_str_field(post, "imageUrl") is .Some(img_url) {
+                        if is_http_url(img_url) {
+                            st.queue_media(
+                                MediaJob {
+                                    url: img_url.clone(),
+                                    kind: "image",
+                                    collection: .Some("blog_posts"),
+                                    record_id: emitted_id,
+                                    field: .Some("imageUrl"),
+                                    filename: .None,
+                                },
+                                true,
+                            )
+                        }
+                    }
+                }
+                if added == 0u64 || batch.len() < 50u64 {
+                    break
+                }
+            }
+        }
+
+        if blogs_ok {
+            st.record_done("sites:blogs", hv_count_for(st, "blogs"))
+        }
+    }
+
+    // 7. URL redirects
+    if hv_begin_task(mut ckpt, resume, "sites:url_redirects", "automation-sites", "url_redirects") {
+        let seen_redir_ids = Set.new<str>()
+        let redir_ok: bool = true
+        for page in 0u64..HARVESTER_MAX_PAGES {
+            let offset = page * 100u64
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("limit", "100"),
+                ("offset", hv_u64_str(offset)),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "sites:url_redirects",
+                "/funnels/lookup/redirect/list$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 0u64 {
+                    redir_ok = false
+                }
+                break
+            }
+            let batch = extract_array(data, ["data", "redirects", "items"])
+            let added: u64 = 0u64
+            for r in batch {
+                let rid = normalize_exported_id(r, "redir")
+                if !seen_redir_ids.insert(rid.clone()) {
+                    continue
+                }
+                added = added + 1u64
+                let _ = st.emit("url_redirects", j_obj_set(r, "id", j_str(rid)))
+            }
+            if added == 0u64 || batch.len() < 100u64 {
+                break
+            }
+        }
+        if redir_ok {
+            st.record_done("sites:url_redirects", hv_count_for(st, "url_redirects"))
+        }
+    }
+
+    // 8. Domains (fallback /domains/hub on 404)
+    if hv_begin_task(mut ckpt, resume, "sites:domains", "automation-sites", "domains") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let first_res = safe_get(mut client, mut ckpt, mut st, "sites:domains", "/domains$qs", false, quiet)
+        let final_res = match move first_res {
+            .Forbidden { status: 404u16 } => safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "sites:domains_hub",
+                "/domains/hub$qs",
+                false,
+                quiet,
+            ),
+            other => other,
+        }
+        if final_res is .Ok { data } {
+            for d in extract_array(data, ["domains", "items", "data"]) {
+                let _ = st.emit("domains", d)
+            }
+            st.record_done("sites:domains", hv_count_for(st, "domains"))
+        }
+    }
+
+    HarvesterState.finish(move st, hv_elapsed_ms(started_ms))
+}

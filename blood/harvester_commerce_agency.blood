@@ -1,0 +1,690 @@
+namespace ghl_export
+
+priv struct CommercePageResult {
+    pub ok: bool,
+    pub status: u16,
+    pub items: Vec<std.json.Value>,
+}
+
+priv fn commerce_paginate_offset(
+    mut client: ReadOnlyClient,
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    task_key: str,
+    collection: str,
+    base_path: str,
+    fixed_params: Vec<(str, str)>,
+    keys: Vec<str>,
+    limit: u64,
+    quiet: bool,
+) -> CommercePageResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let collected: Vec<std.json.Value> = []
+    let seen_ids = Set.new<str>()
+    for page in 0u64..HARVESTER_MAX_PAGES {
+        let offset = page * limit
+        let params: Vec<(str, str)> = []
+        for pair in fixed_params {
+            params.push((pair.0.clone(), pair.1.clone()))
+        }
+        params.push(("limit", hv_u64_str(limit)))
+        params.push(("offset", hv_u64_str(offset)))
+        let qs = build_qs(params)
+        let res = safe_get(mut client, mut ckpt, mut st, task_key, "$base_path$qs", false, quiet)
+        match move res {
+            .Ok { data } => {
+                let batch = extract_array(data, keys)
+                let added: u64 = 0u64
+                for item in batch {
+                    let id = normalize_exported_id(item, collection)
+                    if !seen_ids.insert(id.clone()) {
+                        continue
+                    }
+                    let doc = j_obj_set(item, "id", j_str(id))
+                    let _ = st.emit(collection, doc)
+                    collected.push(doc)
+                    added = added + 1u64
+                }
+                if added == 0u64 || batch.len() < limit {
+                    break
+                }
+            },
+            .Forbidden { status } => {
+                return CommercePageResult { ok: false, status, items: collected }
+            },
+            .Err { status, message: _ } => {
+                return CommercePageResult { ok: false, status, items: collected }
+            },
+        }
+    }
+    CommercePageResult { ok: true, status: 200u16, items: collected }
+}
+
+priv fn commerce_run_offset_task(
+    mut client: ReadOnlyClient,
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    resume: bool,
+    task_key: str,
+    collection: str,
+    base_path: str,
+    fixed_params: Vec<(str, str)>,
+    keys: Vec<str>,
+    quiet: bool,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    if !hv_begin_task(mut ckpt, resume, task_key, "commerce-agency", collection) {
+        return
+    }
+    let res = commerce_paginate_offset(
+        mut client,
+        mut ckpt,
+        mut st,
+        task_key,
+        collection,
+        base_path,
+        fixed_params,
+        keys,
+        100u64,
+        quiet,
+    )
+    if res.ok {
+        st.record_done(task_key, hv_count_for(st, collection))
+    }
+}
+
+pub fn harvest_commerce_agency(
+    mut client: ReadOnlyClient,
+    location_id: str,
+    company_id: Option<str>,
+    mut ckpt: CheckpointStore,
+    resume: bool,
+    quiet: bool,
+) -> DomainHarvestResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let started_ms = now_ms()
+    let st = HarvesterState.new("commerce-agency")
+    let loc_enc = url_encode_component(location_id)
+    let loc_qs = build_qs([("locationId", location_id.clone())])
+
+    // 1. Products + per-product prices + product media
+    if hv_begin_task(mut ckpt, resume, "commerce:products", "commerce-agency", "products") {
+        let products_res = commerce_paginate_offset(
+            mut client,
+            mut ckpt,
+            mut st,
+            "commerce:products",
+            "products",
+            "/products/",
+            [("locationId", location_id.clone())],
+            ["products", "items", "data"],
+            100u64,
+            quiet,
+        )
+
+        for prod in products_res.items {
+            let pid_opt = j_first_opt_str(prod, ["id", "_id"])
+            if j_opt_str_field(prod, "image") is .Some(img) {
+                if is_http_url(img) {
+                    st.queue_media(
+                        MediaJob {
+                            url: img.clone(),
+                            kind: "image",
+                            collection: .Some("products"),
+                            record_id: pid_opt.clone(),
+                            field: .Some("image"),
+                            filename: .None,
+                        },
+                        true,
+                    )
+                }
+            }
+            let medias = j_list_field(prod, "medias")
+            for i in 0u64..medias.len() {
+                let m = medias[i].clone()
+                if j_opt_str_field(m, "url") is .Some(m_url) {
+                    if is_http_url(m_url) {
+                        st.queue_media(
+                            MediaJob {
+                                url: m_url.clone(),
+                                kind: "media",
+                                collection: .Some("products"),
+                                record_id: pid_opt.clone(),
+                                field: .Some("medias[$i].url"),
+                                filename: j_opt_str_field(m, "name"),
+                            },
+                            true,
+                        )
+                    }
+                }
+            }
+            if pid_opt is .Some(pid) {
+                let pid_enc = url_encode_component(pid)
+                let p_res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "commerce:product_prices:$pid",
+                    "/products/$pid_enc/price$loc_qs",
+                    false,
+                    quiet,
+                )
+                if p_res is .Ok { data } {
+                    for price in extract_array(data, ["prices", "items", "data"]) {
+                        let pr_pid = j_opt_str_field(price, "productId") ?? pid.clone()
+                        let _ = st.emit("product_prices", j_obj_set(price, "productId", j_str(pr_pid)))
+                    }
+                }
+            }
+        }
+
+        if products_res.ok {
+            st.record_done("commerce:products", hv_count_for(st, "products"))
+        }
+    }
+
+    // 2. Invoices (+ estimates, schedules, templates)
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:invoices",
+        "invoices",
+        "/invoices/",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["invoices", "data", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:invoice_estimates",
+        "invoice_estimates",
+        "/invoices/estimate/list",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["estimates", "data", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:invoice_schedules",
+        "invoice_schedules",
+        "/invoices/schedule",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["schedules", "data", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:invoice_templates",
+        "invoice_templates",
+        "/invoices/template",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["templates", "data", "items"],
+        quiet,
+    )
+
+    // 3. Payments (orders, transactions, subscriptions, coupons)
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:payment_orders",
+        "payment_orders",
+        "/payments/orders",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["data", "orders", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:payment_transactions",
+        "payment_transactions",
+        "/payments/transactions",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["data", "transactions", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "commerce:payment_subscriptions",
+        "payment_subscriptions",
+        "/payments/subscriptions",
+        [("altId", location_id.clone()), ("altType", "location")],
+        ["data", "subscriptions", "items"],
+        quiet,
+    )
+    if hv_begin_task(mut ckpt, resume, "commerce:payment_coupons", "commerce-agency", "payment_coupons") {
+        let coupons = commerce_paginate_offset(
+            mut client,
+            mut ckpt,
+            mut st,
+            "commerce:payment_coupons",
+            "payment_coupons",
+            "/payments/coupon/list",
+            [("altId", location_id.clone()), ("altType", "location")],
+            ["data", "coupons", "items"],
+            100u64,
+            quiet,
+        )
+        if coupons.ok {
+            st.record_done("commerce:payment_coupons", hv_count_for(st, "payment_coupons"))
+        } else if coupons.status == 404u16 {
+            let alt = commerce_paginate_offset(
+                mut client,
+                mut ckpt,
+                mut st,
+                "commerce:payment_coupons_alt",
+                "payment_coupons",
+                "/payments/coupon",
+                [("altId", location_id.clone()), ("altType", "location")],
+                ["data", "coupons", "items"],
+                100u64,
+                quiet,
+            )
+            if alt.ok {
+                st.record_done("commerce:payment_coupons", hv_count_for(st, "payment_coupons"))
+            }
+        }
+    }
+
+    // 4. Email templates & campaigns
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "marketing:email_templates",
+        "email_templates",
+        "/emails/builder",
+        [("locationId", location_id.clone())],
+        ["builders", "templates", "data", "items"],
+        quiet,
+    )
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "marketing:email_campaigns",
+        "email_campaigns",
+        "/emails/schedule",
+        [("locationId", location_id.clone())],
+        ["schedules", "campaigns", "data", "items"],
+        quiet,
+    )
+
+    // 5a. Social media posting accounts
+    if hv_begin_task(mut ckpt, resume, "social:accounts", "commerce-agency", "social_posts") {
+        let acc_res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "social:accounts",
+            "/social-media-posting/$loc_enc/accounts",
+            false,
+            quiet,
+        )
+        if acc_res is .Ok { data } {
+            for acc in extract_array(data, ["accounts", "results", "data", "items"]) {
+                let _ = st.emit("social_posts", j_obj_set(acc, "_recordType", j_str("account")))
+            }
+            st.record_done("social:accounts", hv_count_for(st, "social_posts"))
+        }
+    }
+
+    // 5b. Social media posts (allowlisted POST)
+    if hv_begin_task(mut ckpt, resume, "social:posts", "commerce-agency", "social_posts") {
+        let seen_post_ids = Set.new<str>()
+        let posts_ok: bool = true
+        for page in 0u64..HARVESTER_MAX_PAGES {
+            let skip = page * 100u64
+            let b = std.json.object()
+            b.push("limit", j_u64(100u64))
+            b.push("skip", j_u64(skip))
+            let body = b.finish()
+            let post_res = safe_post(
+                mut client,
+                mut ckpt,
+                mut st,
+                "social:posts",
+                "/social-media-posting/$loc_enc/posts/list",
+                body,
+                false,
+                quiet,
+            )
+            let .Ok { data } = post_res else {
+                if page == 0u64 {
+                    posts_ok = false
+                }
+                break
+            }
+            let posts = extract_array(data, ["posts", "results", "data", "items"])
+            let added: u64 = 0u64
+            for p in posts {
+                let pid = normalize_exported_id(p, "spost")
+                if !seen_post_ids.insert(pid.clone()) {
+                    continue
+                }
+                added = added + 1u64
+                let _ = st.emit("social_posts", j_obj_set(p, "id", j_str(pid)))
+            }
+            if added == 0u64 || posts.len() < 100u64 {
+                break
+            }
+        }
+        if posts_ok {
+            st.record_done("social:posts", hv_count_for(st, "social_posts"))
+        }
+    }
+
+    // 6. AI agents, knowledge bases, conversation AI agents
+    if hv_begin_task(mut ckpt, resume, "ai:voice_agents", "commerce-agency", "ai_agents") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "ai:voice_agents",
+            "/voice-ai/agents$loc_qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for a in extract_array(data, ["agents", "items", "data"]) {
+                let _ = st.emit("ai_agents", a)
+            }
+            st.record_done("ai:voice_agents", hv_count_for(st, "ai_agents"))
+        }
+    }
+    if hv_begin_task(mut ckpt, resume, "ai:knowledge_bases", "commerce-agency", "knowledge_bases") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "ai:knowledge_bases",
+            "/knowledge-bases/$loc_qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for kb in extract_array(data, ["knowledgeBases", "items", "data"]) {
+                let _ = st.emit("knowledge_bases", kb)
+            }
+            st.record_done("ai:knowledge_bases", hv_count_for(st, "knowledge_bases"))
+        }
+    }
+    if hv_begin_task(mut ckpt, resume, "ai:conv_ai_agents", "commerce-agency", "conv_ai_agents") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "ai:conv_ai_agents",
+            "/conversation-ai/agents$loc_qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for a in extract_array(data, ["agents", "items", "data"]) {
+                let _ = st.emit("conv_ai_agents", a)
+            }
+            st.record_done("ai:conv_ai_agents", hv_count_for(st, "conv_ai_agents"))
+        }
+    }
+
+    // 7a. Media files (queue EVERY file URL!)
+    if hv_begin_task(mut ckpt, resume, "media:files", "commerce-agency", "media_files") {
+        let files_res = commerce_paginate_offset(
+            mut client,
+            mut ckpt,
+            mut st,
+            "media:files",
+            "media_files",
+            "/medias/files",
+            [
+                ("altId", location_id.clone()),
+                ("altType", "location"),
+                ("type", "file"),
+                ("sortBy", "createdAt"),
+                ("sortOrder", "desc"),
+            ],
+            ["files", "items", "data"],
+            100u64,
+            quiet,
+        )
+        for file in files_res.items {
+            let fid = j_opt_str_field(file, "id")
+            if j_first_opt_str(file, ["url", "fileUrl", "downloadUrl"]) is .Some(u) {
+                if is_http_url(u) {
+                    st.queue_media(
+                        MediaJob {
+                            url: u.clone(),
+                            kind: "media",
+                            collection: .Some("media_files"),
+                            record_id: fid,
+                            field: .Some("url"),
+                            filename: j_first_opt_str(file, ["name", "fileName"]),
+                        },
+                        true,
+                    )
+                }
+            }
+        }
+        if files_res.ok {
+            st.record_done("media:files", hv_count_for(st, "media_files"))
+        }
+    }
+
+    // 7b. Media folders
+    commerce_run_offset_task(
+        mut client,
+        mut ckpt,
+        mut st,
+        resume,
+        "media:folders",
+        "media_files",
+        "/medias/files",
+        [
+            ("altId", location_id.clone()),
+            ("altType", "location"),
+            ("type", "folder"),
+            ("sortBy", "createdAt"),
+            ("sortOrder", "desc"),
+        ],
+        ["files", "folders", "items", "data"],
+        quiet,
+    )
+
+    // 8. Reporting dashboards
+    if hv_begin_task(mut ckpt, resume, "reporting:dashboards", "commerce-agency", "reporting_dashboards") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "reporting:dashboards",
+            "/reporting/dashboards$loc_qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for d in extract_array(data, ["dashboards", "items", "data"]) {
+                let _ = st.emit("reporting_dashboards", d)
+            }
+            st.record_done("reporting:dashboards", hv_count_for(st, "reporting_dashboards"))
+        }
+    }
+
+    // 9. Reviews (fallback /locations/:loc/reviews on 404)
+    if hv_begin_task(mut ckpt, resume, "reputation:reviews", "commerce-agency", "reviews") {
+        let rev_qs = build_qs([("locationId", location_id.clone()), ("limit", "50")])
+        let first_res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "reputation:reviews",
+            "/reputation/reviews$rev_qs",
+            false,
+            quiet,
+        )
+        let final_res = match move first_res {
+            .Forbidden { status: 404u16 } => safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "reputation:reviews_alt",
+                "/locations/$loc_enc/reviews",
+                false,
+                quiet,
+            ),
+            other => other,
+        }
+        if final_res is .Ok { data } {
+            for r in extract_array(data, ["reviews", "items", "data"]) {
+                let _ = st.emit("reviews", r)
+            }
+            st.record_done("reputation:reviews", hv_count_for(st, "reviews"))
+        }
+    }
+
+    // 10. Courses / Memberships (fallbacks on 404)
+    if hv_begin_task(mut ckpt, resume, "courses:list", "commerce-agency", "courses") {
+        let res1 = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "courses:list",
+            "/courses/$loc_qs",
+            false,
+            quiet,
+        )
+        let res2 = match move res1 {
+            .Forbidden { status: 404u16 } => safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "courses:memberships",
+                "/memberships/products$loc_qs",
+                false,
+                quiet,
+            ),
+            other => other,
+        }
+        let res3 = match move res2 {
+            .Forbidden { status: 404u16 } => safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "courses:products",
+                "/courses/products$loc_qs",
+                false,
+                quiet,
+            ),
+            other => other,
+        }
+        if res3 is .Ok { data } {
+            for c in extract_array(data, ["courses", "products", "items", "data"]) {
+                let _ = st.emit("courses", c)
+            }
+            st.record_done("courses:list", hv_count_for(st, "courses"))
+        }
+    }
+
+    // 11. Agency Snapshots & SaaS Plans (when company_id is provided)
+    if company_id is .Some(cid) {
+        if !cid.trim().is_empty() {
+            let cmp_qs = build_qs([("companyId", cid.clone())])
+            if hv_begin_task(mut ckpt, resume, "agency:snapshots", "commerce-agency", "snapshots") {
+                let res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "agency:snapshots",
+                    "/snapshots/$cmp_qs",
+                    false,
+                    quiet,
+                )
+                if res is .Ok { data } {
+                    for s in extract_array(data, ["snapshots", "items", "data"]) {
+                        let _ = st.emit("snapshots", s)
+                    }
+                    st.record_done("agency:snapshots", hv_count_for(st, "snapshots"))
+                }
+            }
+            if hv_begin_task(mut ckpt, resume, "agency:saas_plans", "commerce-agency", "saas_plans") {
+                let res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "agency:saas_plans",
+                    "/saas/plans$cmp_qs",
+                    false,
+                    quiet,
+                )
+                if res is .Ok { data } {
+                    for p in extract_array(data, ["plans", "items", "data"]) {
+                        let _ = st.emit("saas_plans", p)
+                    }
+                    st.record_done("agency:saas_plans", hv_count_for(st, "saas_plans"))
+                }
+            }
+        }
+    }
+
+    // 12. Audit logs
+    if hv_begin_task(mut ckpt, resume, "reporting:audit_logs", "commerce-agency", "reporting_audit_logs") {
+        let seen_log_ids = Set.new<str>()
+        let logs_ok: bool = true
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("limit", "100"),
+                ("page", hv_u64_str(page)),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "reporting:audit_logs",
+                "/audit/logs$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 1u64 {
+                    logs_ok = false
+                }
+                break
+            }
+            let batch = extract_array(data, ["logs", "auditLogs", "items", "data"])
+            let added: u64 = 0u64
+            for entry in batch {
+                let lid = normalize_exported_id(entry, "audit")
+                if !seen_log_ids.insert(lid.clone()) {
+                    continue
+                }
+                added = added + 1u64
+                let _ = st.emit("reporting_audit_logs", j_obj_set(entry, "id", j_str(lid)))
+            }
+            if added == 0u64 || batch.len() < 100u64 {
+                break
+            }
+        }
+        if logs_ok {
+            st.record_done("reporting:audit_logs", hv_count_for(st, "reporting_audit_logs"))
+        }
+    }
+
+    HarvesterState.finish(move st, hv_elapsed_ms(started_ms))
+}

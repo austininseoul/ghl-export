@@ -1,0 +1,442 @@
+namespace ghl_export
+
+pub const HARVESTER_MAX_PAGES: u64 = 500u64
+
+pub struct HarvesterState {
+    pub domain: str,
+    pub counts: Map<str, u64>,
+    pub records: Vec<HarvestedRecord>,
+    pub media_queue: Vec<MediaJob>,
+    pub completed_tasks: Vec<CompletedTask>,
+    pub forbidden: Vec<HarvestForbidden>,
+    pub errors: Vec<HarvestError>,
+    pub seen: Set<str>,
+}
+
+pub fn HarvesterState.new(domain: str) -> HarvesterState {
+    HarvesterState {
+        domain: domain.clone(),
+        counts: Map.new<str, u64>(),
+        records: [],
+        media_queue: [],
+        completed_tasks: [],
+        forbidden: [],
+        errors: [],
+        seen: Set.new<str>(),
+    }
+}
+
+pub fn HarvesterState.emit(
+    mut st: HarvesterState,
+    collection: str,
+    doc: std.json.Value,
+) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    if !j_is_obj(doc) {
+        return .None
+    }
+    let id = normalize_exported_id(doc, collection)
+    let seen_key = "$collection:$id"
+    if !st.seen.insert(move seen_key) {
+        return .Some(id)
+    }
+    let out = if j_opt_str_field(doc, "id") is .Some(_) {
+        doc.clone()
+    } else {
+        j_obj_set(doc, "id", j_str(id))
+    }
+    st.records.push(HarvestedRecord { collection: collection.clone(), doc: out })
+    let prev = st.counts.lookup_str(collection) ?? 0u64
+    st.counts.insert(collection.clone(), prev + 1u64)
+    .Some(id)
+}
+
+pub fn HarvesterState.queue_media(mut st: HarvesterState, job: MediaJob, require_http: bool) {
+    let trimmed = job.url.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if require_http && !is_http_url(trimmed) {
+        return
+    }
+    st.media_queue.push(job.clone())
+}
+
+pub fn HarvesterState.record_done(mut st: HarvesterState, task_key: str, row_count: i64) {
+    st.completed_tasks.push(CompletedTask { task_key: task_key.clone(), row_count })
+}
+
+pub fn HarvesterState.finish(move st: HarvesterState, duration_ms: u64) -> DomainHarvestResult {
+    let HarvesterState { domain, counts, records, media_queue, completed_tasks, forbidden, errors, seen: _ } = move st
+    DomainHarvestResult {
+        domain,
+        counts,
+        records,
+        media_queue,
+        completed_tasks,
+        forbidden,
+        errors,
+        duration_ms,
+    }
+}
+
+pub enum SafeResp {
+    Ok { data: std.json.Value },
+    Forbidden { status: u16 },
+    Err { status: u16, message: str },
+}
+
+pub enum RawPostOutcome {
+    Ok { data: std.json.Value },
+    HttpErr { status: u16, message: str },
+    GuardErr { message: str },
+}
+
+priv enum RawHttpCall {
+    Resp { resp: HttpResponse },
+    ReqErr { status: u16, message: str },
+    GuardErr { message: str },
+}
+
+pub fn hv_is_optional_status(status: u16, include_400: bool) -> bool {
+    if status == 401u16 || status == 403u16 || status == 404u16 || status == 422u16 {
+        return true
+    }
+    include_400 && status == 400u16
+}
+
+pub fn hv_is_fallback_status(status: u16) -> bool {
+    status == 403u16 || status == 404u16 || status == 405u16 || status == 422u16 || status == 501u16
+}
+
+pub fn hv_u64_str(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+pub fn hv_i64_str(n: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+pub fn hv_elapsed_ms(started_ms: i64) -> u64 needs { std.sys.Clock } {
+    let delta = now_ms() - started_ms
+    if delta > 0i64 { delta.to_u64() } else { 0u64 }
+}
+
+pub fn hv_count_for(st: HarvesterState, collection: str) -> i64 {
+    (st.counts.lookup_str(collection) ?? 0u64).to_i64()
+}
+
+pub fn hv_begin_task(
+    mut ckpt: CheckpointStore,
+    resume: bool,
+    task_key: str,
+    domain: str,
+    resource: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if resume && ckpt.is_done(task_key) {
+        return false
+    }
+    ckpt.mark_running(task_key, domain, resource)
+    true
+}
+
+pub fn hv_record_failure(
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    task_key: str,
+    status: u16,
+    message: str,
+    include_400: bool,
+) -> SafeResp needs { std.sys.Fs, std.sys.Clock } {
+    if hv_is_optional_status(status, include_400) {
+        ckpt.mark_forbidden(task_key, "$status")
+        st.forbidden.push(HarvestForbidden {
+            domain: st.domain.clone(),
+            task_key: task_key.clone(),
+            status,
+        })
+        return .Forbidden { status }
+    }
+    ckpt.mark_error(task_key, message)
+    st.errors.push(HarvestError {
+        domain: st.domain.clone(),
+        task_key: task_key.clone(),
+        status,
+        message: message.clone(),
+    })
+    .Err { status, message: message.clone() }
+}
+
+priv fn hv_classify_http_call(
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    task_key: str,
+    move raw: RawHttpCall,
+    include_400: bool,
+) -> SafeResp needs { std.sys.Fs, std.sys.Clock } {
+    match move raw {
+        .Resp { resp } => {
+            let HttpResponse { ok, status, data, raw_text: _, body: _, content_type: _, url: _ } = move resp
+            if ok {
+                .Ok { data }
+            } else {
+                hv_record_failure(mut ckpt, mut st, task_key, status, "HTTP $status", include_400)
+            }
+        },
+        .ReqErr { status, message } => {
+            hv_record_failure(mut ckpt, mut st, task_key, status, message, include_400)
+        },
+        .GuardErr { message } => {
+            hv_record_failure(mut ckpt, mut st, task_key, 0u16, message, include_400)
+        },
+    }
+}
+
+pub fn safe_get(
+    mut client: ReadOnlyClient,
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    task_key: str,
+    path: str,
+    include_400: bool,
+    quiet: bool,
+) -> SafeResp needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let _ = quiet
+    let raw: RawHttpCall = try {
+        .Resp { resp: client.get(path)? }
+    } catch {
+        ReadOnlyViolation { method, url, reason } => {
+            let v = ReadOnlyViolation {
+                method: method.clone(),
+                url: url.clone(),
+                reason: reason.clone(),
+            }
+            .GuardErr { message: v.message() }
+        },
+        ClientReqError { message, status } => .ReqErr { status, message: message.clone() },
+    }
+    hv_classify_http_call(mut ckpt, mut st, task_key, move raw, include_400)
+}
+
+pub fn safe_post(
+    mut client: ReadOnlyClient,
+    mut ckpt: CheckpointStore,
+    mut st: HarvesterState,
+    task_key: str,
+    path: str,
+    body: std.json.Value,
+    include_400: bool,
+    quiet: bool,
+) -> SafeResp needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let _ = quiet
+    let raw: RawHttpCall = try {
+        .Resp { resp: client.post_search(path, body)? }
+    } catch {
+        ReadOnlyViolation { method, url, reason } => {
+            let v = ReadOnlyViolation {
+                method: method.clone(),
+                url: url.clone(),
+                reason: reason.clone(),
+            }
+            .GuardErr { message: v.message() }
+        },
+        ClientReqError { message, status } => .ReqErr { status, message: message.clone() },
+    }
+    hv_classify_http_call(mut ckpt, mut st, task_key, move raw, include_400)
+}
+
+pub fn hv_raw_post(
+    mut client: ReadOnlyClient,
+    path: str,
+    body: std.json.Value,
+) -> RawPostOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    try {
+        let resp = client.post_search(path, body)?
+        let HttpResponse { ok, status, data, raw_text: _, body: _, content_type: _, url: _ } = move resp
+        if ok {
+            .Ok { data }
+        } else {
+            .HttpErr { status, message: "HTTP $status" }
+        }
+    } catch {
+        ReadOnlyViolation { method, url, reason } => {
+            let v = ReadOnlyViolation {
+                method: method.clone(),
+                url: url.clone(),
+                reason: reason.clone(),
+            }
+            .GuardErr { message: v.message() }
+        },
+        ClientReqError { message, status } => .HttpErr { status, message: message.clone() },
+    }
+}
+
+pub fn extract_array(res: std.json.Value, keys: Vec<str>) -> Vec<std.json.Value> {
+    if j_is_list(res) {
+        return j_as_list(res)
+    }
+    if !j_is_obj(res) {
+        return []
+    }
+    for k in keys {
+        if j_get(res, k) is .Some(v) {
+            if j_is_list(v) {
+                return j_as_list(v)
+            }
+        }
+    }
+    if j_get(res, "data") is .Some(d) {
+        if j_is_list(d) {
+            return j_as_list(d)
+        }
+        if j_is_obj(d) {
+            for k in keys {
+                if j_get(d, k) is .Some(v) {
+                    if j_is_list(v) {
+                        return j_as_list(v)
+                    }
+                }
+            }
+        }
+    }
+    if j_get(res, "messages") is .Some(m) {
+        if j_is_obj(m) {
+            if j_get(m, "messages") is .Some(inner) {
+                if j_is_list(inner) {
+                    return j_as_list(inner)
+                }
+            }
+        }
+    }
+    for pair in j_obj_entries(res) {
+        if j_is_list(pair.1) {
+            return j_as_list(pair.1)
+        }
+    }
+    []
+}
+
+pub fn extract_meta_cursors(res: std.json.Value) -> (str, str) {
+    if !j_is_obj(res) {
+        return ("", "")
+    }
+    let meta_opt: Option<std.json.Value> = match j_get(res, "meta") {
+        .Some(m) if j_is_obj(m) => .Some(m),
+        _ => match j_get_path(res, "data", "meta") {
+            .Some(m) if j_is_obj(m) => .Some(m),
+            _ => .None,
+        },
+    }
+    let .Some(meta) = meta_opt else { return ("", "") }
+    let start_after_id = j_str_field(meta, "startAfterId", "")
+    let start_after = j_str_field(meta, "startAfter", "")
+    (start_after_id, start_after)
+}
+
+priv fn hv_is_url_terminator(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+        || c == 34u8 || c == 39u8 || c == 60u8 || c == 62u8 || c == 41u8
+}
+
+priv fn hv_eq_ascii_ci(c: u8, lo: u8) -> bool {
+    c == lo || (c >= 65u8 && c <= 90u8 && (c + 32u8) == lo)
+}
+
+priv fn hv_http_scheme_len(b: [u8], i: u64) -> u64 {
+    if i + 7u64 > b.len {
+        return 0u64
+    }
+    if !hv_eq_ascii_ci(b[i], 104u8)
+        || !hv_eq_ascii_ci(b[i + 1u64], 116u8)
+        || !hv_eq_ascii_ci(b[i + 2u64], 116u8)
+        || !hv_eq_ascii_ci(b[i + 3u64], 112u8)
+    {
+        return 0u64
+    }
+    if b[i + 4u64] == 58u8 && b[i + 5u64] == 47u8 && b[i + 6u64] == 47u8 {
+        return 7u64
+    }
+    if i + 8u64 <= b.len
+        && hv_eq_ascii_ci(b[i + 4u64], 115u8)
+        && b[i + 5u64] == 58u8
+        && b[i + 6u64] == 47u8
+        && b[i + 7u64] == 47u8
+    {
+        return 8u64
+    }
+    0u64
+}
+
+priv fn hv_is_asset_url(url: str) -> bool {
+    let low = ascii_lower(url)
+    if low.contains("msgsndr")
+        || low.contains("filesafe")
+        || low.contains("leadconnectorhq")
+        || low.contains("storage.googleapis.com")
+    {
+        return true
+    }
+    let path_part: str = if (try low.find("?")) is .Ok(qi) {
+        low[0..qi].clone()
+    } else {
+        low.clone()
+    }
+    path_part.ends_with(".png")
+        || path_part.ends_with(".jpg")
+        || path_part.ends_with(".jpeg")
+        || path_part.ends_with(".gif")
+        || path_part.ends_with(".webp")
+        || path_part.ends_with(".svg")
+        || path_part.ends_with(".ico")
+        || path_part.ends_with(".mp4")
+        || path_part.ends_with(".webm")
+        || path_part.ends_with(".pdf")
+        || path_part.ends_with(".woff")
+        || path_part.ends_with(".woff2")
+}
+
+priv fn hv_scan_str_asset_urls(s: str, mut out: Set<str>) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let slen = hv_http_scheme_len(b, i)
+        if slen > 0u64 {
+            let j: u64 = i + slen
+            while j < b.len && !hv_is_url_terminator(b[j]) {
+                j = j + 1u64
+            }
+            if j > i + slen {
+                let candidate = s[i..j].clone()
+                if hv_is_asset_url(candidate) {
+                    let _ = out.insert(move candidate)
+                }
+            }
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn collect_asset_urls(v: std.json.Value, mut out: Set<str>, depth: u64) {
+    if depth > 8u64 {
+        return
+    }
+    match v {
+        .Str { value } => hv_scan_str_asset_urls(value, mut out),
+        .List { items } => {
+            for i in 0u64..items.len() {
+                collect_asset_urls(items.get(i).clone(), mut out, depth + 1u64)
+            }
+        },
+        .Object { keys: _, values } => {
+            for i in 0u64..values.len() {
+                collect_asset_urls(values.get(i).clone(), mut out, depth + 1u64)
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } => (),
+    }
+}

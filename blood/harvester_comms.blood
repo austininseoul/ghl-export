@@ -1,0 +1,420 @@
+namespace ghl_export
+
+priv const COMMS_DAY_MS: i64 = 86_400_000i64
+priv const COMMS_WINDOW_MS: i64 = 180i64 * 86_400_000i64
+
+priv fn comms_is_call_message(msg: std.json.Value) -> bool {
+    let t = ascii_upper(j_first_str(msg, ["type", "messageType"], ""))
+    let ct = ascii_lower(j_str_field(msg, "contentType", ""))
+    let has_call = match j_get(msg, "call") {
+        .Some(.Null) => false,
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => !value.is_empty(),
+        .Some(.Number { value }) => (std.num.parse_f64(value.text) ?? 0.0f64) != 0.0f64,
+        .Some(_) => true,
+        .None => false,
+    }
+    t == "TYPE_CALL" || t.contains("CALL") || ct.contains("call") || has_call
+}
+
+priv fn comms_next_conv_date(data: std.json.Value, last: std.json.Value) -> str {
+    if j_opt_str_field(data, "startAfterDate") is .Some(s) {
+        return s
+    }
+    let sort_list = j_list_field(last, "sort")
+    if !sort_list.is_empty() {
+        if j_val_to_opt_nonempty(sort_list[0u64]) is .Some(s) {
+            return s
+        }
+    }
+    if j_opt_str_field(last, "lastMessageDate") is .Some(s) {
+        return s
+    }
+    j_str_field(last, "dateUpdated", "")
+}
+
+priv fn comms_next_conv_msg_id(data: std.json.Value, last: std.json.Value) -> str {
+    if j_opt_str_field(data, "lastMessageId") is .Some(s) {
+        return s
+    }
+    if j_opt_str_field(last, "lastMessageId") is .Some(s) {
+        return s
+    }
+    j_str_field(last, "id", "")
+}
+
+priv fn comms_next_msg_cursor(data: std.json.Value, batch: Vec<std.json.Value>) -> str {
+    if j_get_path(data, "messages", "lastMessageId") is .Some(v) {
+        if j_val_to_opt_nonempty(v) is .Some(s) {
+            return s
+        }
+    }
+    if j_opt_str_field(data, "lastMessageId") is .Some(s) {
+        return s
+    }
+    if !batch.is_empty() {
+        if j_opt_str_field(batch[batch.len() - 1u64], "id") is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn comms_next_page_is_false(data: std.json.Value) -> bool {
+    let val_opt: Option<std.json.Value> = match j_get_path(data, "messages", "nextPage") {
+        .Some(v) => .Some(v),
+        .None => j_get(data, "nextPage"),
+    }
+    match val_opt {
+        .Some(.Bool { value: false }) => true,
+        _ => false,
+    }
+}
+
+pub fn harvest_comms(
+    mut client: ReadOnlyClient,
+    location_id: str,
+    mut ckpt: CheckpointStore,
+    resume: bool,
+    quiet: bool,
+) -> DomainHarvestResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random } {
+    let started_ms = now_ms()
+    let st = HarvesterState.new("comms")
+    let loc_enc = url_encode_component(location_id)
+
+    // 1 & 2. Conversations + per-conversation messages (attachments, recordings, transcriptions)
+    if hv_begin_task(mut ckpt, resume, "comms:conversations", "comms", "conversations") {
+        let conversations: Vec<std.json.Value> = []
+        let seen_conv_ids = Set.new<str>()
+        let start_after_date: str = ""
+        let last_message_id: str = ""
+        let conv_ok: bool = true
+
+        for page in 1u64..=HARVESTER_MAX_PAGES {
+            let qs = build_qs([
+                ("locationId", location_id.clone()),
+                ("limit", "50"),
+                ("startAfterDate", start_after_date.clone()),
+                ("lastMessageId", last_message_id.clone()),
+            ])
+            let res = safe_get(
+                mut client,
+                mut ckpt,
+                mut st,
+                "comms:conversations:search",
+                "/conversations/search$qs",
+                false,
+                quiet,
+            )
+            let .Ok { data } = res else {
+                if page == 1u64 {
+                    conv_ok = false
+                }
+                break
+            }
+
+            let batch = extract_array(data, ["conversations", "items", "data"])
+            let new_count: u64 = 0u64
+            for conv in batch {
+                let .Some(cid) = j_first_opt_str(conv, ["id", "_id"]) else { continue }
+                if !seen_conv_ids.insert(move cid) {
+                    continue
+                }
+                conversations.push(conv.clone())
+                let _ = st.emit("conversations", conv)
+                new_count = new_count + 1u64
+            }
+
+            if new_count == 0u64 || batch.len() < 50u64 {
+                break
+            }
+
+            let last = batch[batch.len() - 1u64].clone()
+            let next_date = comms_next_conv_date(data, last)
+            let next_msg_id = comms_next_conv_msg_id(data, last)
+
+            if !next_date.is_empty() && next_date != start_after_date {
+                start_after_date = next_date
+            }
+            if !next_msg_id.is_empty() && next_msg_id != last_message_id {
+                last_message_id = next_msg_id
+            }
+            if start_after_date.is_empty() && last_message_id.is_empty() {
+                break
+            }
+        }
+
+        // 2. Per-conversation messages
+        for conv in conversations {
+            let .Some(conv_id) = j_first_opt_str(conv, ["id", "_id"]) else { continue }
+            let conv_enc = url_encode_component(conv_id)
+            let seen_msg_ids = Set.new<str>()
+            let msg_cursor: str = ""
+
+            for _page in 1u64..=HARVESTER_MAX_PAGES {
+                let qs = build_qs([
+                    ("limit", "50"),
+                    ("lastMessageId", msg_cursor.clone()),
+                ])
+                let res = safe_get(
+                    mut client,
+                    mut ckpt,
+                    mut st,
+                    "comms:messages:$conv_id",
+                    "/conversations/$conv_enc/messages$qs",
+                    false,
+                    quiet,
+                )
+                let .Ok { data } = res else { break }
+
+                let batch = extract_array(data, ["messages", "items", "data"])
+                let new_count: u64 = 0u64
+
+                for msg in batch {
+                    let .Some(mid) = j_first_opt_str(msg, ["id", "_id"]) else { continue }
+                    if !seen_msg_ids.insert(mid.clone()) {
+                        continue
+                    }
+                    new_count = new_count + 1u64
+
+                    let msg_conv_id = j_opt_str_field(msg, "conversationId") ?? conv_id.clone()
+                    let enriched = j_obj_set(
+                        j_obj_set(msg, "id", j_str(mid)),
+                        "conversationId",
+                        j_str(msg_conv_id),
+                    )
+
+                    // Queue attachments
+                    let atts = j_list_field(msg, "attachments")
+                    for i in 0u64..atts.len() {
+                        let att = atts[i].clone()
+                        let att_url_opt: Option<str> = match att {
+                            .Str { value } => .Some(value.clone()),
+                            _ => j_first_opt_str(att, ["url", "downloadUrl"]),
+                        }
+                        if att_url_opt is .Some(att_url) {
+                            if is_http_url(att_url) {
+                                let fname: Option<str> = if j_is_obj(att) {
+                                    j_first_opt_str(att, ["name", "fileName"])
+                                } else {
+                                    .None
+                                }
+                                st.queue_media(
+                                    MediaJob {
+                                        url: att_url.clone(),
+                                        kind: "attachment",
+                                        collection: .Some("messages"),
+                                        record_id: .Some(mid.clone()),
+                                        field: .Some("attachments[$i]"),
+                                        filename: fname,
+                                    },
+                                    true,
+                                )
+                            }
+                        }
+                    }
+
+                    // Call recording + transcription
+                    if comms_is_call_message(msg) {
+                        let mid_enc = url_encode_component(mid)
+                        let rec_path = "/conversations/messages/$mid_enc/locations/$loc_enc/recording"
+                        st.queue_media(
+                            MediaJob {
+                                url: rec_path,
+                                kind: "recording",
+                                collection: .Some("messages"),
+                                record_id: .Some(mid.clone()),
+                                field: .Some("recording"),
+                                filename: .Some("call-$mid.mp3"),
+                            },
+                            false,
+                        )
+
+                        let trans_res = safe_get(
+                            mut client,
+                            mut ckpt,
+                            mut st,
+                            "comms:transcription:$mid",
+                            "/conversations/messages/$mid_enc/locations/$loc_enc/transcription",
+                            false,
+                            quiet,
+                        )
+                        if trans_res is .Ok { data: t_data } {
+                            if !j_is_null(t_data) {
+                                enriched = j_obj_set(enriched, "transcription", t_data)
+                            }
+                        }
+                    }
+
+                    let _ = st.emit("messages", enriched)
+                }
+
+                let next_false = comms_next_page_is_false(data)
+                let next_cursor = comms_next_msg_cursor(data, batch)
+                if new_count == 0u64 || next_false || next_cursor.is_empty() || next_cursor == msg_cursor {
+                    break
+                }
+                msg_cursor = next_cursor
+            }
+        }
+
+        if conv_ok {
+            st.record_done("comms:conversations", hv_count_for(st, "conversations"))
+        }
+    }
+
+    // 3. Trigger links
+    if hv_begin_task(mut ckpt, resume, "comms:trigger_links", "comms", "conv_trigger_links") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(mut client, mut ckpt, mut st, "comms:trigger_links", "/links/$qs", false, quiet)
+        if res is .Ok { data } {
+            for link in extract_array(data, ["links", "items"]) {
+                let _ = st.emit("conv_trigger_links", link)
+            }
+            st.record_done("comms:trigger_links", hv_count_for(st, "conv_trigger_links"))
+        }
+    }
+
+    // 4. Snippets / templates
+    if hv_begin_task(mut ckpt, resume, "comms:snippets", "comms", "conv_snippets") {
+        let qs = build_qs([("limit", "100")])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "comms:snippets",
+            "/locations/$loc_enc/templates$qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for tpl in extract_array(data, ["templates", "snippets", "items"]) {
+                let _ = st.emit("conv_snippets", tpl)
+            }
+            st.record_done("comms:snippets", hv_count_for(st, "conv_snippets"))
+        }
+    }
+
+    // 5a. Phone numbers
+    if hv_begin_task(mut ckpt, resume, "comms:phone_numbers", "comms", "phone_numbers") {
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "comms:phone_numbers",
+            "/phone-system/numbers/location/$loc_enc",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for num in extract_array(data, ["numbers", "phoneNumbers", "items"]) {
+                let _ = st.emit("phone_numbers", num)
+            }
+            st.record_done("comms:phone_numbers", hv_count_for(st, "phone_numbers"))
+        }
+    }
+
+    // 5b. Phone number pools
+    if hv_begin_task(mut ckpt, resume, "comms:phone_number_pools", "comms", "phone_number_pools") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "comms:phone_number_pools",
+            "/phone-system/number-pools$qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for pool in extract_array(data, ["pools", "numberPools", "items"]) {
+                let _ = st.emit("phone_number_pools", pool)
+            }
+            st.record_done("comms:phone_number_pools", hv_count_for(st, "phone_number_pools"))
+        }
+    }
+
+    // 6. Calendar groups
+    if hv_begin_task(mut ckpt, resume, "comms:calendar_groups", "comms", "calendar_groups") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "comms:calendar_groups",
+            "/calendars/groups$qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            for g in extract_array(data, ["groups", "items"]) {
+                let _ = st.emit("calendar_groups", g)
+            }
+            st.record_done("comms:calendar_groups", hv_count_for(st, "calendar_groups"))
+        }
+    }
+
+    // 7. Calendars + 180-day windowed appointment sweep (-3y to +1y)
+    if hv_begin_task(mut ckpt, resume, "comms:calendars", "comms", "calendars") {
+        let qs = build_qs([("locationId", location_id.clone())])
+        let res = safe_get(
+            mut client,
+            mut ckpt,
+            mut st,
+            "comms:calendars",
+            "/calendars/$qs",
+            false,
+            quiet,
+        )
+        if res is .Ok { data } {
+            let calendars: Vec<std.json.Value> = []
+            for cal in extract_array(data, ["calendars", "items"]) {
+                calendars.push(cal.clone())
+                let _ = st.emit("calendars", cal)
+            }
+
+            let now = now_ms()
+            let range_start = now - 3i64 * 365i64 * COMMS_DAY_MS
+            let range_end = now + 365i64 * COMMS_DAY_MS
+
+            for cal in calendars {
+                let .Some(cal_id) = j_first_opt_str(cal, ["id", "_id"]) else { continue }
+                let start = range_start
+                while start < range_end {
+                    let cand_end = start + COMMS_WINDOW_MS
+                    let end = if cand_end < range_end { cand_end } else { range_end }
+                    let ev_qs = build_qs([
+                        ("locationId", location_id.clone()),
+                        ("calendarId", cal_id.clone()),
+                        ("startTime", hv_i64_str(start)),
+                        ("endTime", hv_i64_str(end)),
+                    ])
+                    let ev_res = safe_get(
+                        mut client,
+                        mut ckpt,
+                        mut st,
+                        "comms:appointments:$cal_id",
+                        "/calendars/events$ev_qs",
+                        false,
+                        quiet,
+                    )
+                    match ev_res {
+                        .Ok { data: ev_data } => {
+                            for ev in extract_array(ev_data, ["events", "appointments", "items"]) {
+                                let ev_cal_id = j_opt_str_field(ev, "calendarId") ?? cal_id.clone()
+                                let _ = st.emit("appointments", j_obj_set(ev, "calendarId", j_str(ev_cal_id)))
+                            }
+                        },
+                        .Forbidden { .. } => break,
+                        .Err { .. } => (),
+                    }
+                    start = start + COMMS_WINDOW_MS
+                }
+            }
+
+            st.record_done("comms:calendars", hv_count_for(st, "calendars"))
+        }
+    }
+
+    HarvesterState.finish(move st, hv_elapsed_ms(started_ms))
+}
