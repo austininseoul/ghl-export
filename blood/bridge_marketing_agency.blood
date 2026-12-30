@@ -1,0 +1,1472 @@
+namespace ghl_export
+
+priv fn ma_opt_f64(doc: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    for k in keys {
+        if j_get(doc, k) is .Some(fv) {
+            match fv {
+                .Null => (),
+                .Number { value } => {
+                    if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                        return .Some(f)
+                    }
+                },
+                .Str { value } => {
+                    let t = value.trim()
+                    if !t.is_empty() {
+                        if (try std.num.parse_f64(t)) is .Ok(f) {
+                            return .Some(f)
+                        }
+                    }
+                },
+                .Bool { value } => {
+                    return .Some(if value { 1.0f64 } else { 0.0f64 })
+                },
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn ma_opt_i64(doc: std.json.Value, keys: Vec<str>) -> Option<i64> {
+    for k in keys {
+        if j_get(doc, k) is .Some(fv) {
+            match fv {
+                .Null => (),
+                .Number { value } => {
+                    let pi: Option<i64> = try std.num.parse_i64(value.text)
+                    if pi is .Some(i) {
+                        return .Some(i)
+                    } else if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                        return .Some(f.to_i64())
+                    }
+                },
+                .Str { value } => {
+                    let t = value.trim()
+                    if !t.is_empty() {
+                        let pi: Option<i64> = try std.num.parse_i64(t)
+                        if pi is .Some(i) {
+                            return .Some(i)
+                        } else if (try std.num.parse_f64(t)) is .Ok(f) {
+                            return .Some(f.to_i64())
+                        }
+                    }
+                },
+                .Bool { value } => {
+                    return .Some(if value { 1i64 } else { 0i64 })
+                },
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn ma_path_opt_str(doc: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if j_get_path(doc, k1, k2) is .Some(fv) {
+        j_val_to_opt_nonempty(fv)
+    } else {
+        .None
+    }
+}
+
+pub fn sync_marketing_agency_collection(
+    mut db: ExportDb,
+    col: str,
+    doc: std.json.Value,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let id = j_first_str(doc, ["id", "_id"], "")
+    let ts = now_iso()
+    match col {
+        "email_templates" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let parent_id: Option<str> = if j_first_opt_str(doc, ["parentFolderId", "parent_folder_id"]) is .Some(pf) {
+                ensure_email_template(mut db, .Some(pf), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let item_type = j_enum(
+                j_first_opt_str(doc, ["itemType", "item_type", "type"]),
+                ["folder", "template"],
+                "template",
+                [],
+                false,
+            )
+            let editor_type = j_enum(
+                j_first_opt_str(doc, ["editorType", "editor_type"]),
+                ["html", "builder", "plain_text", "code"],
+                "html",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "parent_folder_id", "item_type", "name", "editor_type",
+                "subject_line", "preview_text", "from_name", "from_email", "editor_content",
+                "archived", "deleted", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(parent_id),
+                v_text(item_type),
+                v_text(j_first_str(doc, ["name"], "Template")),
+                v_text(editor_type),
+                v_text(j_first_str(doc, ["subjectLine", "subject_line", "subject"], "")),
+                v_text(j_first_str(doc, ["previewText", "preview_text"], "")),
+                v_text(j_first_str(doc, ["fromName", "from_name"], "")),
+                v_text(j_first_str(doc, ["fromEmail", "from_email"], "")),
+                v_text(j_first_str(doc, ["editorContent", "editor_content", "html"], "")),
+                v_int(j_first_bool_int(doc, ["archived"], 0i64)),
+                v_int(j_first_bool_int(doc, ["deleted"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("email_templates", cols, params)?
+            true
+        },
+        "email_campaigns" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let tpl_id: Option<str> = if j_first_opt_str(doc, ["templateId", "template_id"]) is .Some(tid) {
+                ensure_email_template(mut db, .Some(tid), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "scheduled", "sending", "sent", "paused", "cancelled", "failed"],
+                "draft",
+                [("canceled", "cancelled")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "template_id", "name", "subject", "from_name", "from_email",
+                "status", "recipients_count", "open_rate", "click_rate", "bounce_rate",
+                "scheduled_at", "sent_at", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(tpl_id),
+                v_text(j_first_str(doc, ["name"], "Email Campaign")),
+                v_text(j_first_str(doc, ["subject"], "")),
+                v_text(j_first_str(doc, ["fromName", "from_name"], "")),
+                v_text(j_first_str(doc, ["fromEmail", "from_email"], "")),
+                v_text(status),
+                v_int(j_first_i64(doc, ["recipientsCount", "recipients_count", "recipients"], 0i64)),
+                v_real(j_first_f64(doc, ["openRate", "open_rate"], 0.0f64)),
+                v_real(j_first_f64(doc, ["clickRate", "click_rate"], 0.0f64)),
+                v_real(j_first_f64(doc, ["bounceRate", "bounce_rate"], 0.0f64)),
+                v_opt_text(j_first_opt_str(doc, ["scheduledAt", "scheduled_at"])),
+                v_opt_text(j_first_opt_str(doc, ["sentAt", "sent_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("email_campaigns", cols, params)?
+            true
+        },
+        "social_posts" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let platform = j_enum(
+                j_opt_str_field(doc, "platform"),
+                ["Instagram", "Facebook", "LinkedIn", "X", "Twitter", "TikTok", "YouTube", "Google", "Pinterest", "Threads"],
+                "Instagram",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "scheduled", "publishing", "published", "failed", "in_review", "rejected", "archived"],
+                "draft",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "created_by", "platform", "status", "content",
+                "media_urls_json", "scheduled_at", "published_at", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(created_by),
+                v_text(platform),
+                v_text(status),
+                v_text(j_first_str(doc, ["content"], "")),
+                v_text(j_first_json(doc, ["mediaUrls", "media_urls", "media_urls_json"], "[]")),
+                v_opt_text(j_first_opt_str(doc, ["scheduledAt", "scheduled_at"])),
+                v_opt_text(j_first_opt_str(doc, ["publishedAt", "published_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("social_posts", cols, params)?
+            true
+        },
+        "brand_boards" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let cols: Vec<str> = [
+                "id", "location_id", "name", "is_default", "logos_json", "colors_json",
+                "fonts_json", "voice_json", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(j_first_str(doc, ["name"], "Brand Kit")),
+                v_int(j_first_bool_int(doc, ["isDefault", "is_default"], 0i64)),
+                v_text(j_first_json(doc, ["logos", "logos_json"], "[]")),
+                v_text(j_first_json(doc, ["colors", "colors_json"], "[]")),
+                v_text(j_first_json(doc, ["fonts", "fonts_json"], "[]")),
+                v_text(j_first_json(doc, ["voice", "voice_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("brand_boards", cols, params)?
+            true
+        },
+        "countdown_timers" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let ttype = j_enum(
+                j_first_opt_str(doc, ["timerType", "timer_type", "type"]),
+                ["fixed", "recurring", "evergreen"],
+                "fixed",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["active", "paused", "expired", "archived"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "name", "timer_type", "status", "ends_at",
+                "duration_seconds", "redirect_url", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(j_first_str(doc, ["name"], "Timer")),
+                v_text(ttype),
+                v_text(status),
+                v_opt_text(j_first_opt_str(doc, ["endsAt", "ends_at"])),
+                v_opt_int(ma_opt_i64(doc, ["durationSeconds", "duration_seconds"])),
+                v_opt_text(j_first_opt_str(doc, ["redirectUrl", "redirect_url"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("countdown_timers", cols, params)?
+            true
+        },
+        "qr_codes" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let qtype = j_enum(
+                j_first_opt_str(doc, ["qrType", "qr_type", "type"]),
+                ["url", "vcard", "sms", "email", "phone", "wifi", "review", "payment"],
+                "url",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "name", "qr_type", "target_value", "scan_count",
+                "style_json", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(j_first_str(doc, ["name"], "QR Code")),
+                v_text(qtype),
+                v_text(j_first_str(doc, ["targetValue", "target_value", "url"], "")),
+                v_int(j_first_i64(doc, ["scanCount", "scan_count", "scans"], 0i64)),
+                v_text(j_first_json(doc, ["style", "style_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("qr_codes", cols, params)?
+            true
+        },
+        "knowledge_bases" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["active", "training", "failed", "archived"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "name", "description", "status", "source_count",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(j_first_str(doc, ["name"], "Knowledge Base")),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_text(status),
+                v_int(j_first_i64(doc, ["sourceCount", "source_count"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("knowledge_bases", cols, params)?
+            true
+        },
+        "kb_sources" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let kb_in = j_first_str(doc, ["knowledgeBaseId", "knowledge_base_id", "kbId"], "kb_${lid}_default")
+            let kb_id = ensure_knowledge_base(mut db, .Some(kb_in.clone()), .Some(lid.clone()))? ?? kb_in
+            let stype = j_enum(
+                j_first_opt_str(doc, ["sourceType", "source_type", "type"]),
+                ["url", "sitemap", "file", "text", "notion", "google_doc"],
+                "url",
+                [],
+                false,
+            )
+            let sstatus = j_enum(
+                j_first_opt_str(doc, ["syncStatus", "sync_status", "status"]),
+                ["pending", "crawling", "training", "trained", "failed"],
+                "trained",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "knowledge_base_id", "source_type", "title", "source_url",
+                "content_text", "sync_status", "last_synced_at", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(kb_id),
+                v_text(stype),
+                v_text(j_first_str(doc, ["title", "name"], "")),
+                v_opt_text(j_first_opt_str(doc, ["sourceUrl", "source_url", "url"])),
+                v_opt_text(j_first_opt_str(doc, ["contentText", "content_text", "content"])),
+                v_text(sstatus),
+                v_opt_text(j_first_opt_str(doc, ["lastSyncedAt", "last_synced_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("kb_sources", cols, params)?
+            true
+        },
+        "kb_faqs" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let kb_in = j_first_str(doc, ["knowledgeBaseId", "knowledge_base_id", "kbId"], "kb_${lid}_default")
+            let kb_id = ensure_knowledge_base(mut db, .Some(kb_in.clone()), .Some(lid.clone()))? ?? kb_in
+            let cols: Vec<str> = [
+                "id", "location_id", "knowledge_base_id", "question", "answer", "is_active",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(kb_id),
+                v_text(j_first_str(doc, ["question"], "")),
+                v_text(j_first_str(doc, ["answer"], "")),
+                v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("kb_faqs", cols, params)?
+            true
+        },
+        "ai_agents" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let kb_id: Option<str> = if j_first_opt_str(doc, ["knowledgeBaseId", "knowledge_base_id"]) is .Some(kb) {
+                ensure_knowledge_base(mut db, .Some(kb), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let kind = j_enum(
+                j_first_opt_str(doc, ["kind", "type"]),
+                ["voice_ai", "conversation_ai", "agent_studio", "workflow_ai", "content_ai", "reviews_ai"],
+                "agent_studio",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["active", "inactive", "draft", "autopilot", "suggestive", "off", "paused"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "knowledge_base_id", "kind", "name", "status", "model",
+                "voice", "phone_number", "system_prompt", "calls_handled",
+                "conversations_handled", "bookings_made", "runs_count", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(kb_id),
+                v_text(kind),
+                v_text(j_first_str(doc, ["name"], "AI Agent")),
+                v_text(status),
+                v_opt_text(j_opt_str_field(doc, "model")),
+                v_opt_text(j_opt_str_field(doc, "voice")),
+                v_opt_text(j_first_opt_str(doc, ["phoneNumber", "phone_number"])),
+                v_text(j_first_str(doc, ["systemPrompt", "system_prompt", "prompt"], "")),
+                v_int(j_first_i64(doc, ["callsHandled", "calls_handled"], 0i64)),
+                v_int(j_first_i64(doc, ["conversationsHandled", "conversations_handled"], 0i64)),
+                v_int(j_first_i64(doc, ["bookingsMade", "bookings_made"], 0i64)),
+                v_int(j_first_i64(doc, ["runsCount", "runs_count"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("ai_agents", cols, params)?
+            true
+        },
+        "conv_ai_agents" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let ai_agent_id: Option<str> = if j_first_opt_str(doc, ["aiAgentId", "ai_agent_id"]) is .Some(a) {
+                ensure_ai_agent(mut db, .Some(a), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let kb_id: Option<str> = if j_first_opt_str(doc, ["knowledgeBaseId", "knowledge_base_id"]) is .Some(kb) {
+                ensure_knowledge_base(mut db, .Some(kb), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let mode = j_enum(
+                j_opt_str_field(doc, "mode"),
+                ["off", "suggestive", "autopilot"],
+                "autopilot",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "ai_agent_id", "knowledge_base_id", "name", "mode",
+                "channels_json", "business_name", "max_messages", "sleep_minutes", "is_primary",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(ai_agent_id),
+                v_opt_text(kb_id),
+                v_text(j_first_str(doc, ["name"], "Conversation AI")),
+                v_text(mode),
+                v_text(j_first_json(doc, ["channels", "channels_json"], "[]")),
+                v_text(j_first_str(doc, ["businessName", "business_name"], "")),
+                v_int(j_first_i64(doc, ["maxMessages", "max_messages"], 10i64)),
+                v_int(j_first_i64(doc, ["sleepMinutes", "sleep_minutes"], 0i64)),
+                v_int(j_first_bool_int(doc, ["isPrimary", "is_primary"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("conv_ai_agents", cols, params)?
+            true
+        },
+        "voice_ai_call_logs" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let ai_agent_id: Option<str> = if j_first_opt_str(doc, ["aiAgentId", "ai_agent_id"]) is .Some(a) {
+                ensure_ai_agent(mut db, .Some(a), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let cid: Option<str> = if j_first_opt_str(doc, ["contactId", "contact_id"]) is .Some(c) {
+                ensure_contact(mut db, .Some(c), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let mid: Option<str> = if j_first_opt_str(doc, ["messageId", "message_id"]) is .Some(m) {
+                ensure_message(mut db, .Some(m), .Some(lid.clone()), .None, cid.clone())?
+            } else {
+                .None
+            }
+            let direction = j_enum(
+                j_opt_str_field(doc, "direction"),
+                ["inbound", "outbound"],
+                "inbound",
+                [],
+                false,
+            )
+            let call_status = j_enum(
+                j_first_opt_str(doc, ["callStatus", "call_status", "status"]),
+                ["initiated", "ringing", "in-progress", "completed", "no-answer", "busy", "failed", "voicemail"],
+                "completed",
+                [],
+                false,
+            )
+            let sentiment: Option<str> = match j_opt_str_field(doc, "sentiment") {
+                .Some(raw_s) => {
+                    let low = ascii_lower(raw_s.trim())
+                    if low == "positive" || low == "neutral" || low == "negative" {
+                        .Some(low)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let cols: Vec<str> = [
+                "id", "location_id", "ai_agent_id", "contact_id", "message_id", "direction",
+                "call_status", "duration_seconds", "sentiment", "summary", "transcript_text",
+                "recording_url", "booked_appointment", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(ai_agent_id),
+                v_opt_text(cid),
+                v_opt_text(mid),
+                v_text(direction),
+                v_text(call_status),
+                v_int(j_first_i64(doc, ["durationSeconds", "duration_seconds", "duration"], 0i64)),
+                v_opt_text(sentiment),
+                v_text(j_first_str(doc, ["summary"], "")),
+                v_opt_text(j_first_opt_str(doc, ["transcriptText", "transcript_text", "transcript"])),
+                v_opt_text(j_first_opt_str(doc, ["recordingUrl", "recording_url"])),
+                v_int(j_first_bool_int(doc, ["bookedAppointment", "booked_appointment"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("voice_ai_call_logs", cols, params)?
+            true
+        },
+        "certificate_templates" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let ttype = j_enum(
+                j_first_opt_str(doc, ["templateType", "template_type", "type"]),
+                ["course_completion", "badge", "achievement", "custom"],
+                "course_completion",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "name", "template_type", "is_active", "design_json",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(j_first_str(doc, ["name"], "Certificate")),
+                v_text(ttype),
+                v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+                v_text(j_first_json(doc, ["design", "design_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("certificate_templates", cols, params)?
+            true
+        },
+        "courses" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let cert_id: Option<str> = if j_first_opt_str(doc, ["certificateTemplateId", "certificate_template_id"]) is .Some(ct) {
+                ensure_cert_template(mut db, .Some(ct), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "published", "archived"],
+                "published",
+                [("active", "published")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "certificate_template_id", "title", "slug", "description",
+                "status", "learners_count", "modules_count", "lessons_count", "price",
+                "currency", "thumbnail_url", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(cert_id),
+                v_text(j_first_str(doc, ["title", "name"], "Course")),
+                v_opt_text(j_opt_str_field(doc, "slug")),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_text(status),
+                v_int(j_first_i64(doc, ["learnersCount", "learners_count"], 0i64)),
+                v_int(j_first_i64(doc, ["modulesCount", "modules_count"], 0i64)),
+                v_int(j_first_i64(doc, ["lessonsCount", "lessons_count"], 0i64)),
+                v_real(j_first_f64(doc, ["price"], 0.0f64)),
+                v_text(j_first_str(doc, ["currency"], "USD")),
+                v_opt_text(j_first_opt_str(doc, ["thumbnailUrl", "thumbnail_url"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("courses", cols, params)?
+            true
+        },
+        "course_lessons" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let crs_in = j_first_str(doc, ["courseId", "course_id"], "crs_${lid}_default")
+            let course_id = ensure_course(mut db, .Some(crs_in.clone()), .Some(lid.clone()))? ?? crs_in
+            let ltype = j_enum(
+                j_first_opt_str(doc, ["lessonType", "lesson_type", "type"]),
+                ["video", "text", "audio", "quiz", "assignment", "download"],
+                "video",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "course_id", "module_name", "title", "lesson_type",
+                "position", "duration_seconds", "content_url", "body_html", "is_published",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(course_id),
+                v_text(j_first_str(doc, ["moduleName", "module_name"], "Module 1")),
+                v_text(j_first_str(doc, ["title", "name"], "Lesson")),
+                v_text(ltype),
+                v_int(j_first_i64(doc, ["position"], 0i64)),
+                v_int(j_first_i64(doc, ["durationSeconds", "duration_seconds"], 0i64)),
+                v_opt_text(j_first_opt_str(doc, ["contentUrl", "content_url"])),
+                v_text(j_first_str(doc, ["bodyHtml", "body_html"], "")),
+                v_int(j_first_bool_int(doc, ["isPublished", "is_published"], 1i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("course_lessons", cols, params)?
+            true
+        },
+        "course_offers" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let crs_in = j_first_str(doc, ["courseId", "course_id"], "crs_${lid}_default")
+            let course_id = ensure_course(mut db, .Some(crs_in.clone()), .Some(lid.clone()))? ?? crs_in
+            let otype = j_enum(
+                j_first_opt_str(doc, ["offerType", "offer_type", "type"]),
+                ["free", "one_time", "recurring", "payment_plan"],
+                "one_time",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "published", "archived"],
+                "published",
+                [("active", "published")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "course_id", "title", "price", "currency", "offer_type",
+                "status", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(course_id),
+                v_text(j_first_str(doc, ["title", "name"], "Offer")),
+                v_real(j_first_f64(doc, ["price"], 0.0f64)),
+                v_text(j_first_str(doc, ["currency"], "USD")),
+                v_text(otype),
+                v_text(status),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("course_offers", cols, params)?
+            true
+        },
+        "course_enrollments" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let crs_in = j_first_str(doc, ["courseId", "course_id"], "crs_${lid}_default")
+            let course_id = ensure_course(mut db, .Some(crs_in.clone()), .Some(lid.clone()))? ?? crs_in
+            let offer_id: Option<str> = if j_first_opt_str(doc, ["offerId", "offer_id"]) is .Some(oid) {
+                ensure_course_offer(mut db, .Some(oid), .Some(course_id.clone()), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let cnt_in = j_first_str(doc, ["contactId", "contact_id"], "cnt_${lid}_default")
+            let cid = ensure_contact(mut db, .Some(cnt_in.clone()), .Some(lid.clone()))? ?? cnt_in
+            let row_id = db.resolve_unique("course_enrollments", ["course_id", "contact_id"], [course_id.clone(), cid.clone()], id) ?? id
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["active", "completed", "paused", "revoked", "expired"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "course_id", "offer_id", "contact_id", "status",
+                "progress_percent", "enrolled_at", "completed_at", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(row_id),
+                v_text(lid),
+                v_text(course_id),
+                v_opt_text(offer_id),
+                v_text(cid),
+                v_text(status),
+                v_real(j_first_f64(doc, ["progressPercent", "progress_percent", "progress"], 0.0f64)),
+                v_text(j_first_iso(doc, ["enrolledAt", "enrolled_at", "createdAt", "created_at"], ts)),
+                v_opt_text(j_first_opt_str(doc, ["completedAt", "completed_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("course_enrollments", cols, params)?
+            true
+        },
+        "community_groups" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let owner_id: Option<str> = if j_first_opt_str(doc, ["ownerUserId", "owner_user_id"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let vis = j_enum(
+                j_opt_str_field(doc, "visibility"),
+                ["public", "private", "secret"],
+                "private",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["active", "archived"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "owner_user_id", "name", "slug", "description",
+                "visibility", "member_count", "status", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(owner_id),
+                v_text(j_first_str(doc, ["name"], "Group")),
+                v_opt_text(j_opt_str_field(doc, "slug")),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_text(vis),
+                v_int(j_first_i64(doc, ["memberCount", "member_count"], 0i64)),
+                v_text(status),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("community_groups", cols, params)?
+            true
+        },
+        "community_posts" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let grp_in = j_first_str(doc, ["groupId", "group_id"], "grp_${lid}_default")
+            let gid = ensure_community_group(mut db, .Some(grp_in.clone()), .Some(lid.clone()))? ?? grp_in
+            let author_cid: Option<str> = if j_first_opt_str(doc, ["authorContactId", "author_contact_id"]) is .Some(c) {
+                ensure_contact(mut db, .Some(c), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let author_uid: Option<str> = if j_first_opt_str(doc, ["authorUserId", "author_user_id"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "published", "flagged", "removed"],
+                "published",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "group_id", "author_contact_id", "author_user_id",
+                "title", "body", "channel_name", "likes_count", "comments_count", "is_pinned",
+                "status", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(gid),
+                v_opt_text(author_cid),
+                v_opt_text(author_uid),
+                v_text(j_first_str(doc, ["title"], "")),
+                v_text(j_first_str(doc, ["body", "content"], "")),
+                v_text(j_first_str(doc, ["channelName", "channel_name"], "General")),
+                v_int(j_first_i64(doc, ["likesCount", "likes_count"], 0i64)),
+                v_int(j_first_i64(doc, ["commentsCount", "comments_count"], 0i64)),
+                v_int(j_first_bool_int(doc, ["isPinned", "is_pinned"], 0i64)),
+                v_text(status),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("community_posts", cols, params)?
+            true
+        },
+        "reviews" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let cid: Option<str> = if j_first_opt_str(doc, ["contactId", "contact_id"]) is .Some(c) {
+                ensure_contact(mut db, .Some(c), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let raw_rating = j_first_i64(doc, ["rating"], 5i64)
+            let rating = if raw_rating < 1i64 { 1i64 } else if raw_rating > 5i64 { 5i64 } else { raw_rating }
+            let source = j_enum(
+                j_opt_str_field(doc, "source"),
+                ["Google", "Facebook", "Yelp", "Trustpilot", "Direct", "Other"],
+                "Google",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["pending_reply", "replied", "flagged", "hidden", "resolved"],
+                "pending_reply",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "contact_id", "source", "author_name", "rating",
+                "review_text", "reply_text", "replied_at", "status", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(cid),
+                v_text(source),
+                v_text(j_first_str(doc, ["authorName", "author_name"], "")),
+                v_int(rating),
+                v_text(j_first_str(doc, ["reviewText", "review_text", "text"], "")),
+                v_opt_text(j_first_opt_str(doc, ["replyText", "reply_text", "reply"])),
+                v_opt_text(j_first_opt_str(doc, ["repliedAt", "replied_at"])),
+                v_text(status),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("reviews", cols, params)?
+            true
+        },
+        "review_requests" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let cnt_in = j_first_str(doc, ["contactId", "contact_id"], "cnt_${lid}_default")
+            let cid = ensure_contact(mut db, .Some(cnt_in.clone()), .Some(lid.clone()))? ?? cnt_in
+            let rid: Option<str> = if j_first_opt_str(doc, ["reviewId", "review_id"]) is .Some(r) {
+                ensure_review(mut db, .Some(r), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let channel = j_enum(
+                j_opt_str_field(doc, "channel"),
+                ["sms", "email", "whatsapp"],
+                "sms",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["queued", "sent", "delivered", "clicked", "completed", "failed"],
+                "sent",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "contact_id", "review_id", "channel", "status",
+                "sent_at", "clicked_at", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_text(cid),
+                v_opt_text(rid),
+                v_text(channel),
+                v_text(status),
+                v_opt_text(j_first_opt_str(doc, ["sentAt", "sent_at"])),
+                v_opt_text(j_first_opt_str(doc, ["clickedAt", "clicked_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("review_requests", cols, params)?
+            true
+        },
+        "reputation_listings" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let dir = j_first_str(doc, ["directory", "name"], id)
+            let row_id = db.resolve_unique("reputation_listings", ["location_id", "directory"], [lid.clone(), dir.clone()], id) ?? id
+            let sync_status = j_enum(
+                j_first_opt_str(doc, ["syncStatus", "sync_status", "status"]),
+                ["pending", "syncing", "synced", "mismatch", "disconnected", "error"],
+                "synced",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "directory", "listing_url", "sync_status", "nap_score",
+                "last_checked_at", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(row_id),
+                v_text(lid),
+                v_text(dir),
+                v_opt_text(j_first_opt_str(doc, ["listingUrl", "listing_url", "url"])),
+                v_text(sync_status),
+                v_real(j_first_f64(doc, ["napScore", "nap_score"], 100.0f64)),
+                v_opt_text(j_first_opt_str(doc, ["lastCheckedAt", "last_checked_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("reputation_listings", cols, params)?
+            true
+        },
+        "media_files" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let folder_id: Option<str> = if j_first_opt_str(doc, ["folderId", "folder_id"]) is .Some(f) {
+                ensure_media_file(mut db, .Some(f), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let uploaded_by: Option<str> = if j_first_opt_str(doc, ["uploadedBy", "uploaded_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let mtype = j_enum(
+                j_first_opt_str(doc, ["mediaType", "media_type", "type"]),
+                ["file", "folder"],
+                "file",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "folder_id", "uploaded_by", "name", "media_type",
+                "mime_type", "size_bytes", "url", "alt_text", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(folder_id),
+                v_opt_text(uploaded_by),
+                v_text(j_first_str(doc, ["name"], id)),
+                v_text(mtype),
+                v_opt_text(j_first_opt_str(doc, ["mimeType", "mime_type"])),
+                v_int(j_first_i64(doc, ["sizeBytes", "size_bytes", "size"], 0i64)),
+                v_opt_text(j_opt_str_field(doc, "url")),
+                v_opt_text(j_first_opt_str(doc, ["altText", "alt_text"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("media_files", cols, params)?
+            true
+        },
+        "marketplace_apps" => {
+            if id.is_empty() { return true }
+            let cid: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+                .Some(ensure_company(mut db, .Some(c), .None)?)
+            } else {
+                .None
+            }
+            let slug: Option<str> = match j_opt_str_field(doc, "slug") {
+                .Some(s) => {
+                    if db.resolve_unique("marketplace_apps", ["slug"], [s.clone()], id) is .Some(_) {
+                        .Some("$s-$id")
+                    } else {
+                        .Some(s)
+                    }
+                },
+                .None => .None,
+            }
+            let dist = j_enum(
+                j_first_opt_str(doc, ["distributionType", "distribution_type"]),
+                ["public", "agency", "sub_account", "private"],
+                "agency",
+                [],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["draft", "in_review", "active", "suspended", "deprecated"],
+                "active",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "company_id", "name", "slug", "client_id", "category", "description",
+                "distribution_type", "status", "scopes_json", "redirect_uris_json",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_opt_text(cid),
+                v_text(j_first_str(doc, ["name"], id)),
+                v_opt_text(slug),
+                v_opt_text(j_first_opt_str(doc, ["clientId", "client_id"])),
+                v_text(j_first_str(doc, ["category"], "integration")),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_text(dist),
+                v_text(status),
+                v_text(j_first_json(doc, ["scopes", "scopes_json"], "[]")),
+                v_text(j_first_json(doc, ["redirectUris", "redirect_uris", "redirect_uris_json"], "[]")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("marketplace_apps", cols, params)?
+            true
+        },
+        "marketplace_installations" => {
+            if id.is_empty() { return true }
+            let app_in = j_first_str(doc, ["appId", "app_id"], "app_default")
+            let app_id = ensure_marketplace_app(mut db, .Some(app_in.clone()))? ?? app_in
+            let cid: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+                .Some(ensure_company(mut db, .Some(c), .None)?)
+            } else {
+                .None
+            }
+            let lid: Option<str> = if j_first_opt_str(doc, ["locationId", "location_id"]) is .Some(l) {
+                .Some(ensure_location(mut db, .Some(l), cid.clone(), .None)?)
+            } else {
+                .None
+            }
+            let installed_by: Option<str> = if j_first_opt_str(doc, ["installedBy", "installed_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), lid.clone(), cid.clone())?
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["installed", "paused", "uninstalled", "revoked"],
+                "installed",
+                [("active", "installed")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "app_id", "company_id", "location_id", "installed_by", "status",
+                "granted_scopes_json", "installed_at", "uninstalled_at", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(app_id),
+                v_opt_text(cid),
+                v_opt_text(lid),
+                v_opt_text(installed_by),
+                v_text(status),
+                v_text(j_first_json(doc, ["grantedScopes", "granted_scopes", "scopes", "granted_scopes_json"], "[]")),
+                v_text(j_first_iso(doc, ["installedAt", "installed_at", "createdAt", "created_at"], ts)),
+                v_opt_text(j_first_opt_str(doc, ["uninstalledAt", "uninstalled_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("marketplace_installations", cols, params)?
+            true
+        },
+        "webhooks" => {
+            if id.is_empty() { return true }
+            let cid: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+                .Some(ensure_company(mut db, .Some(c), .None)?)
+            } else {
+                .None
+            }
+            let lid: Option<str> = if j_first_opt_str(doc, ["locationId", "location_id"]) is .Some(l) {
+                .Some(ensure_location(mut db, .Some(l), cid.clone(), .None)?)
+            } else {
+                .None
+            }
+            let app_id: Option<str> = if j_first_opt_str(doc, ["appId", "app_id"]) is .Some(a) {
+                ensure_marketplace_app(mut db, .Some(a))?
+            } else {
+                .None
+            }
+            let cols: Vec<str> = [
+                "id", "company_id", "location_id", "app_id", "target_url", "events_json",
+                "signing_secret", "is_active", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_opt_text(cid),
+                v_opt_text(lid),
+                v_opt_text(app_id),
+                v_text(j_first_str(doc, ["targetUrl", "target_url", "url"], "https://example.test/webhook")),
+                v_text(j_first_json(doc, ["events", "events_json"], "[]")),
+                v_opt_text(j_first_opt_str(doc, ["signingSecret", "signing_secret", "secret"])),
+                v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("webhooks", cols, params)?
+            true
+        },
+        "webhook_deliveries" => {
+            if id.is_empty() { return true }
+            let wh_in = j_first_str(doc, ["webhookId", "webhook_id"], "wh_default")
+            let wh_id = ensure_webhook(mut db, .Some(wh_in.clone()))? ?? wh_in
+            let lid: Option<str> = if j_first_opt_str(doc, ["locationId", "location_id"]) is .Some(l) {
+                .Some(ensure_location(mut db, .Some(l), .None, .None)?)
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["pending", "delivered", "retrying", "failed", "dead_letter"],
+                "pending",
+                [("success", "delivered")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "webhook_id", "location_id", "event_type", "event_id", "attempt_number",
+                "http_status", "status", "duration_ms", "error_message", "request_body",
+                "response_body", "delivered_at", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(wh_id),
+                v_opt_text(lid),
+                v_text(j_first_str(doc, ["eventType", "event_type", "event"], "event")),
+                v_opt_text(j_first_opt_str(doc, ["eventId", "event_id"])),
+                v_int(j_first_i64(doc, ["attemptNumber", "attempt_number", "attempt"], 1i64)),
+                v_opt_int(ma_opt_i64(doc, ["httpStatus", "http_status"])),
+                v_text(status),
+                v_int(j_first_i64(doc, ["durationMs", "duration_ms"], 0i64)),
+                v_opt_text(j_first_opt_str(doc, ["errorMessage", "error_message"])),
+                v_text(j_first_json(doc, ["requestBody", "request_body"], "{}")),
+                v_opt_text(j_first_opt_str(doc, ["responseBody", "response_body"])),
+                v_opt_text(j_first_opt_str(doc, ["deliveredAt", "delivered_at"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("webhook_deliveries", cols, params)?
+            true
+        },
+        "saas_plans" => {
+            if id.is_empty() { return true }
+            let cid = ensure_company(mut db, j_first_opt_str(doc, ["companyId", "company_id"]), .None)?
+            let cols: Vec<str> = [
+                "id", "company_id", "name", "monthly_price", "yearly_price", "currency",
+                "sub_accounts_limit", "sms_markup", "email_markup", "ai_enabled", "is_active",
+                "features_json", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(cid),
+                v_text(j_first_str(doc, ["name"], "Plan")),
+                v_real(j_first_f64(doc, ["monthlyPrice", "monthly_price", "price"], 0.0f64)),
+                v_real(j_first_f64(doc, ["yearlyPrice", "yearly_price"], 0.0f64)),
+                v_text(j_first_str(doc, ["currency"], "USD")),
+                v_int(j_first_i64(doc, ["subAccountsLimit", "sub_accounts_limit", "subAccounts"], 1i64)),
+                v_real(j_first_f64(doc, ["smsMarkup", "sms_markup"], 1.0f64)),
+                v_real(j_first_f64(doc, ["emailMarkup", "email_markup"], 1.0f64)),
+                v_int(j_first_bool_int(doc, ["aiEnabled", "ai_enabled"], 0i64)),
+                v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+                v_text(j_first_json(doc, ["features", "features_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("saas_plans", cols, params)?
+            true
+        },
+        "snapshots" => {
+            if id.is_empty() { return true }
+            let cid = ensure_company(mut db, j_first_opt_str(doc, ["companyId", "company_id"]), .None)?
+            let src_lid: Option<str> = if j_first_opt_str(doc, ["sourceLocationId", "source_location_id"]) is .Some(l) {
+                .Some(ensure_location(mut db, .Some(l), .Some(cid.clone()), .None)?)
+            } else {
+                .None
+            }
+            let stype = j_enum(
+                j_first_opt_str(doc, ["snapshotType", "snapshot_type", "type"]),
+                ["own", "imported", "shared", "marketplace"],
+                "own",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "company_id", "source_location_id", "name", "snapshot_type",
+                "workflows_count", "funnels_count", "calendars_count", "forms_count",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(cid),
+                v_opt_text(src_lid),
+                v_text(j_first_str(doc, ["name"], "Snapshot")),
+                v_text(stype),
+                v_int(j_first_i64(doc, ["workflowsCount", "workflows_count"], 0i64)),
+                v_int(j_first_i64(doc, ["funnelsCount", "funnels_count"], 0i64)),
+                v_int(j_first_i64(doc, ["calendarsCount", "calendars_count"], 0i64)),
+                v_int(j_first_i64(doc, ["formsCount", "forms_count"], 0i64)),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("snapshots", cols, params)?
+            true
+        },
+        "snapshot_deployments" => {
+            if id.is_empty() { return true }
+            let cid = ensure_company(mut db, j_first_opt_str(doc, ["companyId", "company_id"]), .None)?
+            let snap_in = j_first_str(doc, ["snapshotId", "snapshot_id"], "snap_default")
+            let snap_id = ensure_snapshot(mut db, .Some(snap_in.clone()), .Some(cid.clone()))? ?? snap_in
+            let target_lid = ensure_location(
+                mut db,
+                j_first_opt_str(doc, ["targetLocationId", "target_location_id", "locationId", "location_id"]),
+                .Some(cid.clone()),
+                .None,
+            )?
+            let deployed_by: Option<str> = if j_first_opt_str(doc, ["deployedBy", "deployed_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(target_lid.clone()), .Some(cid.clone()))?
+            } else {
+                .None
+            }
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["queued", "in_progress", "completed", "partial", "failed"],
+                "queued",
+                [("deployed", "completed"), ("success", "completed")],
+                false,
+            )
+            let policy = j_enum(
+                j_first_opt_str(doc, ["conflictPolicy", "conflict_policy"]),
+                ["skip", "overwrite", "duplicate"],
+                "skip",
+                [],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "snapshot_id", "company_id", "target_location_id", "deployed_by", "status",
+                "conflict_policy", "started_at", "completed_at", "summary_json",
+                "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(snap_id),
+                v_text(cid),
+                v_text(target_lid),
+                v_opt_text(deployed_by),
+                v_text(status),
+                v_text(policy),
+                v_opt_text(j_first_opt_str(doc, ["startedAt", "started_at"])),
+                v_opt_text(j_first_opt_str(doc, ["completedAt", "completed_at"])),
+                v_text(j_first_json(doc, ["summary", "summary_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("snapshot_deployments", cols, params)?
+            true
+        },
+        "wallet_transactions" => {
+            if id.is_empty() { return true }
+            let cid = ensure_company(mut db, j_first_opt_str(doc, ["companyId", "company_id"]), .None)?
+            let lid: Option<str> = if j_first_opt_str(doc, ["locationId", "location_id"]) is .Some(l) {
+                .Some(ensure_location(mut db, .Some(l), .Some(cid.clone()), .None)?)
+            } else {
+                .None
+            }
+            let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), lid.clone(), .Some(cid.clone()))?
+            } else {
+                .None
+            }
+            let tx_type = j_enum(
+                j_first_opt_str(doc, ["txType", "tx_type", "type"]),
+                ["topup", "sms_charge", "email_charge", "call_charge", "ai_charge", "phone_rental", "refund", "adjustment", "rebilling_credit"],
+                "adjustment",
+                [
+                    ("top_up", "topup"),
+                    ("rebilling", "rebilling_credit"),
+                    ("charge", "sms_charge"),
+                    ("sms", "sms_charge"),
+                    ("email", "email_charge"),
+                    ("call", "call_charge"),
+                    ("ai", "ai_charge"),
+                ],
+                false,
+            )
+            let status = j_enum(
+                j_opt_str_field(doc, "status"),
+                ["pending", "posted", "reversed", "failed"],
+                "posted",
+                [("completed", "posted"), ("succeeded", "posted")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "company_id", "location_id", "created_by", "tx_type", "amount", "currency",
+                "balance_after", "description", "status", "reference_id", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(cid),
+                v_opt_text(lid),
+                v_opt_text(created_by),
+                v_text(tx_type),
+                v_real(j_first_f64(doc, ["amount"], 0.0f64)),
+                v_text(j_first_str(doc, ["currency"], "USD")),
+                v_opt_real(ma_opt_f64(doc, ["balanceAfter", "balance_after"])),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_text(status),
+                v_opt_text(j_first_opt_str(doc, ["referenceId", "reference_id", "reference"])),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("wallet_transactions", cols, params)?
+            true
+        },
+        "reporting_dashboards" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let vis_raw: Option<str> = match j_opt_str_field(doc, "visibility") { .Some(v) => .Some(v), .None => ma_path_opt_str(doc, "permissions", "visibility") }
+            let visibility = j_enum(
+                vis_raw,
+                ["private", "location", "company"],
+                "location",
+                [("all", "location")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "created_by", "name", "description", "is_default",
+                "visibility", "widgets_json", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(created_by),
+                v_text(j_first_str(doc, ["name"], "Dashboard")),
+                v_text(j_first_str(doc, ["description"], "")),
+                v_int(j_first_bool_int(doc, ["isDefault", "is_default"], 0i64)),
+                v_text(visibility),
+                v_text(j_first_json(doc, ["widgets", "widgets_json"], "[]")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("reporting_dashboards", cols, params)?
+            true
+        },
+        "reporting_reports" => {
+            if id.is_empty() { return true }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+            let dash_id: Option<str> = if j_first_opt_str(doc, ["dashboardId", "dashboard_id"]) is .Some(d) {
+                ensure_dashboard(mut db, .Some(d), .Some(lid.clone()))?
+            } else {
+                .None
+            }
+            let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+                ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+            } else {
+                .None
+            }
+            let rtype = j_enum(
+                j_first_opt_str(doc, ["reportType", "report_type", "type"]),
+                ["attribution", "call_reporting", "appointment", "pipeline", "revenue", "ad_spend", "agent_performance", "custom"],
+                "custom",
+                [("calls", "call_reporting"), ("opportunities", "pipeline")],
+                false,
+            )
+            let cols: Vec<str> = [
+                "id", "location_id", "dashboard_id", "created_by", "name", "report_type",
+                "schedule_cron", "last_run_at", "config_json", "payload_json",
+                "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_text(lid),
+                v_opt_text(dash_id),
+                v_opt_text(created_by),
+                v_text(j_first_str(doc, ["name"], "Report")),
+                v_text(rtype),
+                v_opt_text(j_first_opt_str(doc, ["scheduleCron", "schedule_cron", "schedule"])),
+                v_opt_text(j_first_opt_str(doc, ["lastRunAt", "last_run_at"])),
+                v_text(j_first_json(doc, ["config", "config_json"], "{}")),
+                v_text(j_encode(doc)),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("reporting_reports", cols, params)?
+            true
+        },
+        "catalog_resources" => {
+            if id.is_empty() { return true }
+            let cid: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+                .Some(ensure_company(mut db, .Some(c), .None)?)
+            } else {
+                .None
+            }
+            let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), cid.clone(), .None)?
+            let payload_str: str = match j_get(doc, "payload") {
+                .Some(pv) => {
+                    if pv is .Null { j_encode(doc) } else { j_val_to_json(pv, "{}") }
+                },
+                .None => j_encode(doc),
+            }
+            let cols: Vec<str> = [
+                "id", "company_id", "location_id", "resource_type", "external_id",
+                "name", "status", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(id),
+                v_opt_text(cid),
+                v_text(lid),
+                v_text(j_first_str(doc, ["resourceType", "resource_type"], "generic")),
+                v_opt_text(j_first_opt_str(doc, ["externalId", "external_id"])),
+                v_text(j_first_str(doc, ["name"], "")),
+                v_text(j_first_str(doc, ["status"], "active")),
+                v_text(payload_str),
+                v_text(j_first_iso(doc, ["createdAt", "created_at"], ts)),
+                v_text(j_first_iso(doc, ["updatedAt", "updated_at"], ts)),
+            ]
+            db.upsert_row("catalog_resources", cols, params)?
+            true
+        },
+        _ => false,
+    }
+}

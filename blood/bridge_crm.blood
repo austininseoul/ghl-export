@@ -1,0 +1,1228 @@
+namespace ghl_export
+
+priv fn crm_no_aliases() -> Vec<(str, str)> {
+    let empty: Vec<(str, str)> = []
+    empty
+}
+
+priv fn crm_or_opt(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => match b { .Some(v2) => .Some(v2.clone()), .None => .None },
+    }
+}
+
+priv fn crm_opt_str_path(doc: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if j_get_path(doc, k1, k2) is .Some(v) {
+        j_val_to_opt_nonempty(v)
+    } else {
+        .None
+    }
+}
+
+priv fn crm_opt_bool_int(doc: std.json.Value, keys: Vec<str>) -> Option<i64> {
+    for k in keys {
+        if j_get(doc, k) is .Some(v) {
+            if !(v is .Null) {
+                return .Some(j_val_to_bool_int(v, 0i64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn crm_path_bool_int(doc: std.json.Value, k1: str, k2: str) -> Option<i64> {
+    if j_get_path(doc, k1, k2) is .Some(v) {
+        if !(v is .Null) {
+            return .Some(j_val_to_bool_int(v, 0i64))
+        }
+    }
+    .None
+}
+
+priv fn crm_join_name(first_name: str, last_name: str) -> str {
+    let f = first_name.trim()
+    let l = last_name.trim()
+    if f.is_empty() {
+        l
+    } else if l.is_empty() {
+        f
+    } else {
+        "$f $l"
+    }
+}
+
+priv fn crm_first_list_val(doc: std.json.Value, keys: Vec<str>) -> Option<Vec<std.json.Value>> {
+    for k in keys {
+        if j_get(doc, k) is .Some(v) {
+            if j_is_list(v) {
+                return .Some(j_as_list(v))
+            }
+        }
+    }
+    .None
+}
+
+priv fn crm_first_non_null_val(doc: std.json.Value, keys: Vec<str>) -> Option<std.json.Value> {
+    for k in keys {
+        if j_get(doc, k) is .Some(v) {
+            if !(v is .Null) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn crm_sync_contact_tags(
+    mut db: ExportDb,
+    location_id: str,
+    contact_id: str,
+    tags: Vec<std.json.Value>,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let kept = Set.new<str>()
+    let ts = now_iso()
+    for raw in tags {
+        let name: str = ""
+        let explicit_id: Option<str> = .None
+        match raw {
+            .Str { value } => {
+                name = value.trim()
+            },
+            .Object { .. } => {
+                name = j_first_str(raw, ["name"], "").trim()
+                explicit_id = j_opt_str_field(raw, "id")
+            },
+            _ => {},
+        }
+        if name.is_empty() { continue }
+        let .Some(tag_id) = ensure_tag(mut db, .Some(location_id.clone()), name, explicit_id)? else {
+            continue
+        }
+        let _ = kept.insert(tag_id.clone())
+        let q: Vec<bsqlite.OwnedVal> = [v_text(contact_id), v_text(tag_id)]
+        if db.query_one_str("SELECT id FROM contact_tags WHERE contact_id = ? AND tag_id = ?", q.view_of()) is .None {
+            let row_id = hash_id("ctg", "${contact_id}:${tag_id}")
+            let cols: Vec<str> = [
+                "id", "location_id", "contact_id", "tag_id", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(row_id),
+                v_text(location_id),
+                v_text(contact_id),
+                v_text(tag_id),
+                v_text("{}"),
+                v_text(ts),
+                v_text(ts),
+            ]
+            db.upsert_row("contact_tags", cols, params)?
+        }
+    }
+    let cq: Vec<bsqlite.OwnedVal> = [v_text(contact_id)]
+    let rs = db.query_params("SELECT id, tag_id FROM contact_tags WHERE contact_id = ?", cq.view_of())?
+    let del_ids: Vec<str> = []
+    for row in rs.rows {
+        if row.vals.len() >= 2u64 {
+            if row.vals[0].as_str() is .Some(rid) {
+                if row.vals[1].as_str() is .Some(tid) {
+                    if !kept.contains(tid) {
+                        del_ids.push(rid)
+                    }
+                }
+            }
+        }
+    }
+    for did in del_ids {
+        let dp: Vec<bsqlite.OwnedVal> = [v_text(did)]
+        let _ = db.exec_params("DELETE FROM contact_tags WHERE id = ?", dp.view_of())?
+    }
+}
+
+priv fn crm_sync_contact_custom_fields(
+    mut db: ExportDb,
+    location_id: str,
+    contact_id: str,
+    custom_fields: Vec<std.json.Value>,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let kept = Set.new<str>()
+    let ts = now_iso()
+    for entry in custom_fields {
+        if !j_is_obj(entry) { continue }
+        let entry_id = j_first_opt_str(entry, ["id", "customFieldId", "custom_field_id"])
+        let entry_name = j_first_opt_str(entry, ["name", "key", "id"])
+        let entry_key = j_first_opt_str(entry, ["fieldKey", "field_key", "key"])
+        let field_id = ensure_custom_field(mut db, entry_id, .Some(location_id.clone()), entry_name, "contact", entry_key)?
+        if field_id.is_empty() { continue }
+        let _ = kept.insert(field_id.clone())
+
+        let field_value: Option<str> = .None
+        let value_json: Option<str> = .None
+        if crm_first_non_null_val(entry, ["value", "field_value", "fieldValue"]) is .Some(val) {
+            match val {
+                .Null => {},
+                .List { .. } | .Object { .. } => {
+                    let encoded = j_encode(val)
+                    field_value = .Some(encoded.clone())
+                    value_json = .Some(encoded)
+                },
+                .Str { value } => {
+                    field_value = .Some(value.clone())
+                },
+                .Number { value } => {
+                    field_value = .Some(value.text.clone())
+                },
+                .Bool { value } => {
+                    field_value = .Some(if value { "true" } else { "false" })
+                },
+            }
+        }
+
+        let q: Vec<bsqlite.OwnedVal> = [v_text(contact_id), v_text(field_id)]
+        let existing = db.query_one_str(
+            "SELECT id FROM contact_custom_field_values WHERE contact_id = ? AND custom_field_id = ?",
+            q.view_of(),
+        )
+        let row_id = existing ?? hash_id("cfv", "${contact_id}:${field_id}")
+        let cols: Vec<str> = [
+            "id", "location_id", "contact_id", "custom_field_id", "field_value", "value_json",
+            "payload_json", "created_at", "updated_at",
+        ]
+        let params: Vec<bsqlite.OwnedVal> = [
+            v_text(row_id),
+            v_text(location_id),
+            v_text(contact_id),
+            v_text(field_id),
+            v_opt_text(field_value),
+            v_opt_text(value_json),
+            v_text(j_encode(entry)),
+            v_text(ts),
+            v_text(ts),
+        ]
+        db.upsert_row("contact_custom_field_values", cols, params)?
+    }
+    let cq: Vec<bsqlite.OwnedVal> = [v_text(contact_id)]
+    let rs = db.query_params("SELECT id, custom_field_id FROM contact_custom_field_values WHERE contact_id = ?", cq.view_of())?
+    let del_ids: Vec<str> = []
+    for row in rs.rows {
+        if row.vals.len() >= 2u64 {
+            if row.vals[0].as_str() is .Some(rid) {
+                if row.vals[1].as_str() is .Some(fid) {
+                    if !kept.contains(fid) {
+                        del_ids.push(rid)
+                    }
+                }
+            }
+        }
+    }
+    for did in del_ids {
+        let dp: Vec<bsqlite.OwnedVal> = [v_text(did)]
+        let _ = db.exec_params("DELETE FROM contact_custom_field_values WHERE id = ?", dp.view_of())?
+    }
+}
+
+priv fn crm_sync_contact_followers(
+    mut db: ExportDb,
+    location_id: str,
+    contact_id: str,
+    followers: Vec<std.json.Value>,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let kept = Set.new<str>()
+    let ts = now_iso()
+    for raw in followers {
+        let raw_uid: Option<str> = match raw {
+            .Str { value } => {
+                let t = value.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            },
+            .Object { .. } => j_first_opt_str(raw, ["userId", "user_id", "id"]),
+            _ => .None,
+        }
+        let .Some(ruid) = raw_uid else { continue }
+        let .Some(uid) = ensure_user(mut db, .Some(ruid), .Some(location_id.clone()), .None)? else {
+            continue
+        }
+        let _ = kept.insert(uid.clone())
+        let q: Vec<bsqlite.OwnedVal> = [v_text(contact_id), v_text(uid)]
+        if db.query_one_str("SELECT id FROM contact_followers WHERE contact_id = ? AND user_id = ?", q.view_of()) is .None {
+            let row_id = hash_id("cfl", "${contact_id}:${uid}")
+            let cols: Vec<str> = [
+                "id", "location_id", "contact_id", "user_id", "payload_json", "created_at", "updated_at",
+            ]
+            let params: Vec<bsqlite.OwnedVal> = [
+                v_text(row_id),
+                v_text(location_id),
+                v_text(contact_id),
+                v_text(uid),
+                v_text("{}"),
+                v_text(ts),
+                v_text(ts),
+            ]
+            db.upsert_row("contact_followers", cols, params)?
+        }
+    }
+    let cq: Vec<bsqlite.OwnedVal> = [v_text(contact_id)]
+    let rs = db.query_params("SELECT id, user_id FROM contact_followers WHERE contact_id = ?", cq.view_of())?
+    let del_ids: Vec<str> = []
+    for row in rs.rows {
+        if row.vals.len() >= 2u64 {
+            if row.vals[0].as_str() is .Some(rid) {
+                if row.vals[1].as_str() is .Some(uid) {
+                    if !kept.contains(uid) {
+                        del_ids.push(rid)
+                    }
+                }
+            }
+        }
+    }
+    for did in del_ids {
+        let dp: Vec<bsqlite.OwnedVal> = [v_text(did)]
+        let _ = db.exec_params("DELETE FROM contact_followers WHERE id = ?", dp.view_of())?
+    }
+}
+
+pub fn sync_principal(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let meta = match j_get(doc, "meta") {
+        .Some(m) => if j_is_obj(m) { m } else { std.json.object().finish() },
+        .None => std.json.object().finish(),
+    }
+    let ts = now_iso()
+    let created_at = j_first_iso(doc, ["createdAt"], ts)
+    let updated_at = j_first_iso(doc, ["updatedAt", "createdAt"], ts)
+    let kind = j_str_field(doc, "kind", "")
+
+    if kind == "company" {
+        let slug: Option<str> = match j_opt_str_field(meta, "slug") {
+            .Some(s) => {
+                let wcols: Vec<str> = ["slug"]
+                let wvals: Vec<str> = [s.clone()]
+                if db.resolve_unique("companies", wcols, wvals, id) is .Some(_) {
+                    .Some("${s}-${id}")
+                } else {
+                    .Some(s)
+                }
+            },
+            .None => .None,
+        }
+        let cols: Vec<str> = [
+            "id", "name", "slug", "domain", "email", "phone", "timezone", "currency", "plan_tier", "status",
+            "logo_url", "website", "address_line1", "city", "state", "country", "postal_code", "settings_json",
+            "payload_json", "created_at", "updated_at",
+        ]
+        let plan_allowed: Vec<str> = ["starter", "unlimited", "pro", "agency", "enterprise", "saas"]
+        let status_allowed: Vec<str> = ["active", "trial", "suspended", "cancelled", "archived"]
+        let params: Vec<bsqlite.OwnedVal> = [
+            v_text(id),
+            v_text(j_first_str(doc, ["name"], id)),
+            v_opt_text(slug),
+            v_opt_text(j_opt_str_field(meta, "domain")),
+            v_opt_text(j_opt_str_field(meta, "email")),
+            v_opt_text(j_opt_str_field(meta, "phone")),
+            v_text(j_first_str(meta, ["timezone"], "UTC")),
+            v_text(j_first_str(meta, ["currency"], "USD")),
+            v_text(j_enum(j_first_opt_str(meta, ["planTier", "plan_tier"]), plan_allowed, "agency", crm_no_aliases(), false)),
+            v_text(j_enum(j_opt_str_field(meta, "status"), status_allowed, "active", crm_no_aliases(), false)),
+            v_opt_text(j_first_opt_str(meta, ["logoUrl", "logo_url"])),
+            v_opt_text(j_opt_str_field(meta, "website")),
+            v_opt_text(j_first_opt_str(meta, ["address", "addressLine1"])),
+            v_opt_text(j_opt_str_field(meta, "city")),
+            v_opt_text(j_opt_str_field(meta, "state")),
+            v_opt_text(j_opt_str_field(meta, "country")),
+            v_opt_text(j_first_opt_str(meta, ["postalCode", "postal_code"])),
+            v_text(j_first_json(meta, ["settings"], "{}")),
+            v_text(j_encode(doc)),
+            v_text(created_at),
+            v_text(updated_at),
+        ]
+        db.upsert_row("companies", cols, params)?
+    } else if kind == "location" {
+        let cid_raw = crm_or_opt(j_opt_str_field(meta, "companyId"), j_opt_str_field(doc, "parentId"))
+        let company_id = ensure_company(mut db, cid_raw, .None)?
+        let allow_dup = crm_path_bool_int(meta, "settings", "allowDuplicateContact")
+            ?? j_first_bool_int(meta, ["allowDuplicateContact", "allow_duplicate_contact"], 0i64)
+        let cols: Vec<str> = [
+            "id", "company_id", "name", "slug", "domain", "email", "phone", "website", "timezone", "currency",
+            "city", "state", "country", "address_line1", "postal_code", "saas_plan_id", "status",
+            "allow_duplicate_contact", "settings_json", "payload_json", "created_at", "updated_at",
+        ]
+        let status_allowed: Vec<str> = ["active", "inactive", "suspended", "pending", "archived"]
+        let params: Vec<bsqlite.OwnedVal> = [
+            v_text(id),
+            v_text(company_id),
+            v_text(j_first_str(doc, ["name"], id)),
+            v_opt_text(j_opt_str_field(meta, "slug")),
+            v_opt_text(j_opt_str_field(meta, "domain")),
+            v_opt_text(j_opt_str_field(meta, "email")),
+            v_opt_text(j_opt_str_field(meta, "phone")),
+            v_opt_text(j_opt_str_field(meta, "website")),
+            v_text(j_first_str(meta, ["timezone"], "UTC")),
+            v_text(j_first_str(meta, ["currency"], "USD")),
+            v_opt_text(j_opt_str_field(meta, "city")),
+            v_opt_text(j_opt_str_field(meta, "state")),
+            v_opt_text(j_opt_str_field(meta, "country")),
+            v_opt_text(j_first_opt_str(meta, ["address", "addressLine1"])),
+            v_opt_text(j_first_opt_str(meta, ["postalCode", "postal_code"])),
+            v_opt_text(j_first_opt_str(meta, ["saasPlanId", "saas_plan_id"])),
+            v_text(j_enum(j_opt_str_field(meta, "status"), status_allowed, "active", crm_no_aliases(), false)),
+            v_int(allow_dup),
+            v_text(j_first_json(meta, ["settings"], "{}")),
+            v_text(j_encode(doc)),
+            v_text(created_at),
+            v_text(updated_at),
+        ]
+        db.upsert_row("locations", cols, params)?
+    }
+}
+
+priv fn crm_sync_location_meta(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let q: Vec<bsqlite.OwnedVal> = [v_text(id)]
+    if db.query_one_str("SELECT id FROM locations WHERE id = ?", q.view_of()) is .None {
+        return
+    }
+    let sets: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if j_get(doc, "saasPlanId") is .Some(spv) {
+        sets.push("saas_plan_id = ?")
+        params.push(v_opt_text(j_val_to_opt_nonempty(spv)))
+    } else if j_get(doc, "saas_plan_id") is .Some(spv2) {
+        sets.push("saas_plan_id = ?")
+        params.push(v_opt_text(j_val_to_opt_nonempty(spv2)))
+    }
+    if j_get(doc, "status") is .Some(sv) {
+        let status_allowed: Vec<str> = ["active", "inactive", "suspended", "pending", "archived"]
+        let norm = j_enum(j_val_to_opt_nonempty(sv), status_allowed, "active", crm_no_aliases(), false)
+        sets.push("status = ?")
+        params.push(v_text(norm))
+    }
+    if sets.len() > 0u64 {
+        sets.push("updated_at = ?")
+        params.push(v_text(now_iso()))
+        params.push(v_text(id))
+        let set_clause = std.text.join(sets, ", ")
+        let _ = db.exec_params("UPDATE locations SET $set_clause WHERE id = ?", params.view_of())?
+    }
+}
+
+priv fn crm_sync_companies(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let slug: Option<str> = match j_opt_str_field(doc, "slug") {
+        .Some(s) => {
+            let wcols: Vec<str> = ["slug"]
+            let wvals: Vec<str> = [s.clone()]
+            if db.resolve_unique("companies", wcols, wvals, id) is .Some(_) {
+                .Some("${s}-${id}")
+            } else {
+                .Some(s)
+            }
+        },
+        .None => .None,
+    }
+    let cols: Vec<str> = [
+        "id", "name", "slug", "domain", "email", "phone", "timezone", "currency", "plan_tier", "status",
+        "logo_url", "website", "address_line1", "city", "state", "country", "postal_code", "settings_json",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let plan_allowed: Vec<str> = ["starter", "unlimited", "pro", "agency", "enterprise", "saas"]
+    let status_allowed: Vec<str> = ["active", "trial", "suspended", "cancelled", "archived"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(j_first_str(doc, ["name"], id)),
+        v_opt_text(slug),
+        v_opt_text(j_opt_str_field(doc, "domain")),
+        v_opt_text(j_opt_str_field(doc, "email")),
+        v_opt_text(j_opt_str_field(doc, "phone")),
+        v_text(j_first_str(doc, ["timezone"], "UTC")),
+        v_text(j_first_str(doc, ["currency"], "USD")),
+        v_text(j_enum(j_first_opt_str(doc, ["planTier", "plan_tier"]), plan_allowed, "agency", crm_no_aliases(), false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_opt_text(j_first_opt_str(doc, ["logoUrl", "logo_url"])),
+        v_opt_text(j_opt_str_field(doc, "website")),
+        v_opt_text(j_first_opt_str(doc, ["addressLine1", "address"])),
+        v_opt_text(j_opt_str_field(doc, "city")),
+        v_opt_text(j_opt_str_field(doc, "state")),
+        v_opt_text(j_opt_str_field(doc, "country")),
+        v_opt_text(j_first_opt_str(doc, ["postalCode", "postal_code"])),
+        v_text(j_first_json(doc, ["settings"], "{}")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt", "dateAdded"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt", "dateUpdated"], ts)),
+    ]
+    db.upsert_row("companies", cols, params)?
+}
+
+priv fn crm_sync_locations(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let company_id = ensure_company(mut db, j_first_opt_str(doc, ["companyId", "company_id"]), .None)?
+    let allow_dup = crm_opt_bool_int(doc, ["allowDuplicateContact", "allow_duplicate_contact"])
+        ?? (crm_path_bool_int(doc, "settings", "allowDuplicateContact") ?? 0i64)
+    let cols: Vec<str> = [
+        "id", "company_id", "name", "slug", "domain", "email", "phone", "website", "timezone", "currency",
+        "city", "state", "country", "address_line1", "postal_code", "saas_plan_id", "status",
+        "allow_duplicate_contact", "settings_json", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["active", "inactive", "suspended", "pending", "archived"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(company_id),
+        v_text(j_first_str(doc, ["name"], id)),
+        v_opt_text(j_opt_str_field(doc, "slug")),
+        v_opt_text(j_opt_str_field(doc, "domain")),
+        v_opt_text(j_opt_str_field(doc, "email")),
+        v_opt_text(j_opt_str_field(doc, "phone")),
+        v_opt_text(j_opt_str_field(doc, "website")),
+        v_text(j_first_str(doc, ["timezone"], "UTC")),
+        v_text(j_first_str(doc, ["currency"], "USD")),
+        v_opt_text(j_opt_str_field(doc, "city")),
+        v_opt_text(j_opt_str_field(doc, "state")),
+        v_opt_text(j_opt_str_field(doc, "country")),
+        v_opt_text(j_first_opt_str(doc, ["addressLine1", "address"])),
+        v_opt_text(j_first_opt_str(doc, ["postalCode", "postal_code"])),
+        v_opt_text(j_first_opt_str(doc, ["saasPlanId", "saas_plan_id"])),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_int(allow_dup),
+        v_text(j_first_json(doc, ["settings"], "{}")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt", "dateAdded"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt", "dateUpdated"], ts)),
+    ]
+    db.upsert_row("locations", cols, params)?
+}
+
+priv fn crm_sync_users(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let location_id: Option<str> = if j_first_opt_str(doc, ["locationId", "location_id"]) is .Some(l) {
+        .Some(ensure_location(mut db, .Some(l), .None, .None)?)
+    } else {
+        .None
+    }
+    let company_id: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+        .Some(ensure_company(mut db, .Some(c), .None)?)
+    } else {
+        .None
+    }
+    let first_name = j_first_str(doc, ["firstName", "first_name"], "")
+    let last_name = j_first_str(doc, ["lastName", "last_name"], "")
+    let joined = crm_join_name(first_name, last_name)
+    let name_fallback = if !joined.is_empty() {
+        joined
+    } else {
+        j_first_str(doc, ["email"], id)
+    }
+    let full_name = j_first_str(doc, ["name"], name_fallback)
+    let role_raw = crm_or_opt(j_opt_str_field(doc, "role"), crm_opt_str_path(doc, "roles", "role"))
+    let acct_raw = crm_or_opt(j_first_opt_str(doc, ["accountType", "account_type"]), crm_opt_str_path(doc, "roles", "type"))
+
+    let cols: Vec<str> = [
+        "id", "company_id", "location_id", "first_name", "last_name", "name", "email", "phone", "role",
+        "account_type", "status", "avatar_url", "timezone", "permissions_json", "payload_json", "created_at", "updated_at",
+    ]
+    let role_allowed: Vec<str> = ["owner", "agency_admin", "admin", "manager", "user", "staff", "viewer"]
+    let acct_allowed: Vec<str> = ["agency", "account"]
+    let status_allowed: Vec<str> = ["active", "invited", "suspended", "disabled", "deleted"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_opt_text(company_id),
+        v_opt_text(location_id),
+        v_text(first_name),
+        v_text(last_name),
+        v_text(full_name),
+        v_text(j_first_str(doc, ["email"], "${id}@local.test")),
+        v_text(j_first_str(doc, ["phone"], "")),
+        v_text(j_enum(role_raw, role_allowed, "user", crm_no_aliases(), false)),
+        v_text(j_enum(acct_raw, acct_allowed, "account", crm_no_aliases(), false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_opt_text(j_first_opt_str(doc, ["avatarUrl", "avatar_url"])),
+        v_opt_text(j_opt_str_field(doc, "timezone")),
+        v_text(j_first_json(doc, ["permissions"], "{}")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("users", cols, params)?
+}
+
+priv fn crm_sync_location_users(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(uid) = ensure_user(mut db, j_first_opt_str(doc, ["userId", "user_id"]), .Some(lid.clone()), .None)? else {
+        return
+    }
+    let wcols: Vec<str> = ["location_id", "user_id"]
+    let wvals: Vec<str> = [lid.clone(), uid.clone()]
+    let row_id = db.resolve_unique("location_users", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "user_id", "role", "is_primary", "status", "permissions_json", "payload_json", "created_at", "updated_at",
+    ]
+    let role_allowed: Vec<str> = ["owner", "agency_admin", "admin", "manager", "user", "staff", "viewer"]
+    let status_allowed: Vec<str> = ["active", "invited", "suspended", "removed"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(uid),
+        v_text(j_enum(j_opt_str_field(doc, "role"), role_allowed, "user", crm_no_aliases(), false)),
+        v_int(j_first_bool_int(doc, ["isPrimary", "is_primary"], 0i64)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_text(j_first_json(doc, ["permissions"], "{}")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("location_users", cols, params)?
+}
+
+priv fn crm_sync_businesses(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "email", "phone", "website", "address", "city", "state", "postal_code",
+        "country", "description", "status", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["active", "inactive", "archived"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], id)),
+        v_opt_text(j_opt_str_field(doc, "email")),
+        v_opt_text(j_opt_str_field(doc, "phone")),
+        v_opt_text(j_opt_str_field(doc, "website")),
+        v_opt_text(j_opt_str_field(doc, "address")),
+        v_opt_text(j_opt_str_field(doc, "city")),
+        v_opt_text(j_opt_str_field(doc, "state")),
+        v_opt_text(j_first_opt_str(doc, ["postalCode", "postal_code"])),
+        v_opt_text(j_opt_str_field(doc, "country")),
+        v_opt_text(j_opt_str_field(doc, "description")),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("businesses", cols, params)?
+}
+
+priv fn crm_sync_contacts(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let business_id: Option<str> = if j_first_opt_str(doc, ["businessId", "business_id"]) is .Some(b) {
+        ensure_business(mut db, .Some(b), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let assigned_to: Option<str> = if j_first_opt_str(doc, ["assignedTo", "assigned_to"]) is .Some(a) {
+        ensure_user(mut db, .Some(a), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let first_name = j_first_str(doc, ["firstName", "first_name"], "")
+    let last_name = j_first_str(doc, ["lastName", "last_name"], "")
+    let joined = crm_join_name(first_name, last_name)
+    let name_fallback = if !joined.is_empty() {
+        joined
+    } else {
+        j_first_str(doc, ["email", "phone"], "")
+    }
+    let full_name = j_first_str(doc, ["full_name", "fullName", "contactName", "name"], name_fallback)
+
+    let cols: Vec<str> = [
+        "id", "location_id", "business_id", "first_name", "last_name", "full_name", "company_name", "email",
+        "phone", "source", "contact_type", "timezone", "dnd", "dnd_settings_json", "assigned_to", "address1",
+        "city", "state", "country", "postal_code", "website", "date_of_birth", "lead_score", "last_activity_at",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let ctype_allowed: Vec<str> = ["lead", "customer", "prospect", "vendor", "partner", "other"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(business_id),
+        v_text(first_name),
+        v_text(last_name),
+        v_text(full_name),
+        v_text(j_first_str(doc, ["companyName", "company_name"], "")),
+        v_text(j_first_str(doc, ["email"], "")),
+        v_text(j_first_str(doc, ["phone"], "")),
+        v_text(j_first_str(doc, ["source"], "GoHighLevel")),
+        v_text(j_enum(j_first_opt_str(doc, ["type", "contactType", "contact_type"]), ctype_allowed, "lead", crm_no_aliases(), false)),
+        v_opt_text(j_opt_str_field(doc, "timezone")),
+        v_int(j_bool_int(doc, "dnd", 0i64)),
+        v_text(j_first_json(doc, ["dndSettings", "dnd_settings"], "{}")),
+        v_opt_text(assigned_to),
+        v_opt_text(j_first_opt_str(doc, ["address1", "address"])),
+        v_opt_text(j_opt_str_field(doc, "city")),
+        v_opt_text(j_opt_str_field(doc, "state")),
+        v_opt_text(j_opt_str_field(doc, "country")),
+        v_opt_text(j_first_opt_str(doc, ["postalCode", "postal_code"])),
+        v_opt_text(j_opt_str_field(doc, "website")),
+        v_opt_text(j_first_opt_str(doc, ["dateOfBirth", "date_of_birth"])),
+        v_real(j_first_f64(doc, ["leadScore", "lead_score", "score"], 0.0f64)),
+        v_opt_text(j_first_opt_str(doc, ["lastActivity", "lastActivityAt", "last_activity_at"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("contacts", cols, params)?
+
+    if crm_first_list_val(doc, ["tags"]) is .Some(tags) {
+        crm_sync_contact_tags(mut db, lid, id, tags)?
+    }
+    if crm_first_list_val(doc, ["customFields", "custom_fields", "customField"]) is .Some(cfs) {
+        crm_sync_contact_custom_fields(mut db, lid, id, cfs)?
+    }
+    if crm_first_list_val(doc, ["followers"]) is .Some(followers) {
+        crm_sync_contact_followers(mut db, lid, id, followers)?
+    }
+}
+
+priv fn crm_sync_tags(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let trimmed = j_first_str(doc, ["name"], id).trim()
+    let name = if trimmed.is_empty() { id.clone() } else { trimmed }
+    let wcols: Vec<str> = ["location_id", "name"]
+    let wvals: Vec<str> = [lid.clone(), name.clone()]
+    let row_id = db.resolve_unique("tags", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "category", "color", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(name),
+        v_opt_text(j_first_opt_str(doc, ["category", "categoryId"])),
+        v_opt_text(j_opt_str_field(doc, "color")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("tags", cols, params)?
+}
+
+priv fn crm_sync_contact_tags_row(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(cid) = ensure_contact(mut db, j_first_opt_str(doc, ["contactId", "contact_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let tid_opt: Option<str> = if j_first_opt_str(doc, ["tagId", "tag_id"]) is .Some(raw_tid) {
+        let tname = j_opt_str_field(doc, "tagName") ?? raw_tid.clone()
+        ensure_tag(mut db, .Some(lid.clone()), tname, .Some(raw_tid))?
+    } else if j_opt_str_field(doc, "name") is .Some(tname) {
+        ensure_tag(mut db, .Some(lid.clone()), tname, .None)?
+    } else {
+        .None
+    }
+    let .Some(tid) = tid_opt else { return }
+    let wcols: Vec<str> = ["contact_id", "tag_id"]
+    let wvals: Vec<str> = [cid.clone(), tid.clone()]
+    let row_id = db.resolve_unique("contact_tags", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "tag_id", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(cid),
+        v_text(tid),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("contact_tags", cols, params)?
+}
+
+priv fn crm_sync_contact_notes(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(cid) = ensure_contact(mut db, j_first_opt_str(doc, ["contactId", "contact_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let uid: Option<str> = if j_first_opt_str(doc, ["userId", "user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "user_id", "body", "pinned", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cid),
+        v_opt_text(uid),
+        v_text(j_first_str(doc, ["body", "note"], "")),
+        v_int(j_bool_int(doc, "pinned", 0i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("contact_notes", cols, params)?
+}
+
+priv fn crm_sync_contact_tasks(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(cid) = ensure_contact(mut db, j_first_opt_str(doc, ["contactId", "contact_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let assigned_to: Option<str> = if j_first_opt_str(doc, ["assignedTo", "assigned_to"]) is .Some(a) {
+        ensure_user(mut db, .Some(a), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "assigned_to", "title", "body", "due_date", "completed",
+        "completed_at", "priority", "payload_json", "created_at", "updated_at",
+    ]
+    let prio_allowed: Vec<str> = ["low", "medium", "high", "urgent"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cid),
+        v_opt_text(assigned_to),
+        v_text(j_first_str(doc, ["title"], "Task")),
+        v_text(j_first_str(doc, ["body"], "")),
+        v_text(j_first_iso(doc, ["dueDate", "due_date"], ts)),
+        v_int(j_bool_int(doc, "completed", 0i64)),
+        v_opt_text(j_first_opt_str(doc, ["completedAt", "completed_at"])),
+        v_text(j_enum(j_opt_str_field(doc, "priority"), prio_allowed, "medium", crm_no_aliases(), false)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("contact_tasks", cols, params)?
+}
+
+priv fn crm_sync_contact_followers_row(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(cid) = ensure_contact(mut db, j_first_opt_str(doc, ["contactId", "contact_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let .Some(uid) = ensure_user(mut db, j_first_opt_str(doc, ["userId", "user_id"]), .Some(lid.clone()), .None)? else {
+        return
+    }
+    let wcols: Vec<str> = ["contact_id", "user_id"]
+    let wvals: Vec<str> = [cid.clone(), uid.clone()]
+    let row_id = db.resolve_unique("contact_followers", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "user_id", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(cid),
+        v_text(uid),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("contact_followers", cols, params)?
+}
+
+priv fn crm_sync_smart_lists(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "created_by", "name", "description", "filters_json", "columns_json", "sort_by",
+        "sort_direction", "is_shared", "payload_json", "created_at", "updated_at",
+    ]
+    let sort_allowed: Vec<str> = ["asc", "desc"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(created_by),
+        v_text(j_first_str(doc, ["name"], "Smart List")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_text(j_first_json(doc, ["filters"], "[]")),
+        v_text(j_first_json(doc, ["columns"], "[]")),
+        v_opt_text(j_first_opt_str(doc, ["sortBy", "sort_by"])),
+        v_text(j_enum(j_first_opt_str(doc, ["sortDirection", "sort_direction"]), sort_allowed, "desc", crm_no_aliases(), false)),
+        v_int(j_first_bool_int(doc, ["isShared", "is_shared"], 0i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("smart_lists", cols, params)?
+}
+
+priv fn crm_sync_custom_fields(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let model_allowed: Vec<str> = ["contact", "opportunity", "company", "custom_object"]
+    let model = j_enum(j_opt_str_field(doc, "model"), model_allowed, "contact", crm_no_aliases(), false)
+    let field_key = j_first_str(doc, ["fieldKey", "field_key", "key"], id)
+    let wcols: Vec<str> = ["location_id", "model", "field_key"]
+    let wvals: Vec<str> = [lid.clone(), model.clone(), field_key.clone()]
+    let row_id = db.resolve_unique("custom_fields", wcols, wvals, id) ?? id.clone()
+
+    let dtype_allowed: Vec<str> = [
+        "TEXT", "LARGE_TEXT", "NUMERICAL", "PHONE", "MONETORY", "MONETARY",
+        "CHECKBOX", "SINGLE_OPTIONS", "MULTIPLE_OPTIONS", "FLOAT", "TIME",
+        "DATE", "TEXTBOX_LIST", "FILE_UPLOAD", "SIGNATURE", "RADIO",
+    ]
+    let dtype_aliases: Vec<(str, str)> = [
+        ("NUMBER", "NUMERICAL"),
+        ("SELECT", "SINGLE_OPTIONS"),
+        ("MULTI_SELECT", "MULTIPLE_OPTIONS"),
+        ("TEXTAREA", "LARGE_TEXT"),
+        ("EMAIL", "TEXT"),
+    ]
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "field_key", "model", "data_type", "placeholder", "position", "parent_id",
+        "is_required", "picklist_options_json", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], field_key)),
+        v_text(field_key),
+        v_text(model),
+        v_text(j_enum(j_first_opt_str(doc, ["dataType", "data_type"]), dtype_allowed, "TEXT", dtype_aliases, true)),
+        v_text(j_first_str(doc, ["placeholder"], "")),
+        v_int(j_first_i64(doc, ["position"], 0i64)),
+        v_opt_text(j_first_opt_str(doc, ["parentId", "parent_id"])),
+        v_int(j_first_bool_int(doc, ["isRequired", "is_required"], 0i64)),
+        v_text(j_first_json(doc, ["picklistOptions", "picklist_options", "options"], "[]")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("custom_fields", cols, params)?
+}
+
+priv fn crm_sync_contact_cfv_row(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(cid) = ensure_contact(mut db, j_first_opt_str(doc, ["contactId", "contact_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let fid = ensure_custom_field(mut db, j_first_opt_str(doc, ["customFieldId", "custom_field_id"]), .Some(lid.clone()), .None, "contact", .None)?
+    if fid.is_empty() { return }
+    let wcols: Vec<str> = ["contact_id", "custom_field_id"]
+    let wvals: Vec<str> = [cid.clone(), fid.clone()]
+    let row_id = db.resolve_unique("contact_custom_field_values", wcols, wvals, id) ?? id.clone()
+    let value_json: Option<str> = match crm_first_non_null_val(doc, ["valueJson", "value_json"]) {
+        .Some(vj) => .Some(j_val_to_json(vj, "{}")),
+        .None => .None,
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "custom_field_id", "field_value", "value_json",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(cid),
+        v_text(fid),
+        v_opt_text(j_first_opt_str(doc, ["fieldValue", "field_value", "value"])),
+        v_opt_text(value_json),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("contact_custom_field_values", cols, params)?
+}
+
+priv fn crm_sync_custom_values(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let field_key = j_first_str(doc, ["fieldKey", "field_key", "key"], id)
+    let wcols: Vec<str> = ["location_id", "field_key"]
+    let wvals: Vec<str> = [lid.clone(), field_key.clone()]
+    let row_id = db.resolve_unique("custom_values", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "field_key", "value", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], field_key)),
+        v_text(field_key),
+        v_text(j_first_str(doc, ["value"], "")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("custom_values", cols, params)?
+}
+
+priv fn crm_sync_custom_objects(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let object_key = j_first_str(doc, ["objectKey", "object_key", "key"], id)
+    let wcols: Vec<str> = ["location_id", "object_key"]
+    let wvals: Vec<str> = [lid.clone(), object_key.clone()]
+    let row_id = db.resolve_unique("custom_objects", wcols, wvals, id) ?? id.clone()
+    let singular = crm_or_opt(j_first_opt_str(doc, ["singularLabel", "singular_label"]), crm_opt_str_path(doc, "labels", "singular")) ?? object_key.clone()
+    let plural = crm_or_opt(j_first_opt_str(doc, ["pluralLabel", "plural_label"]), crm_opt_str_path(doc, "labels", "plural")) ?? "${object_key}s"
+    let cols: Vec<str> = [
+        "id", "location_id", "object_key", "singular_label", "plural_label", "primary_display_property",
+        "description", "fields_json", "status", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["active", "archived"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(object_key),
+        v_text(singular),
+        v_text(plural),
+        v_text(j_first_str(doc, ["primaryDisplayProperty", "primary_display_property"], "name")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_text(j_first_json(doc, ["fields"], "[]")),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("custom_objects", cols, params)?
+}
+
+priv fn crm_sync_custom_object_records(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(oid) = ensure_custom_object(mut db, j_first_opt_str(doc, ["customObjectId", "custom_object_id", "objectId", "objectKey"]), .Some(lid.clone()))? else {
+        return
+    }
+    let owner_id: Option<str> = if j_first_opt_str(doc, ["ownerId", "owner_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "custom_object_id", "owner_id", "display_name", "properties_json", "status",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["active", "archived", "deleted"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(oid),
+        v_opt_text(owner_id),
+        v_text(j_first_str(doc, ["displayName", "display_name", "name"], "")),
+        v_text(j_first_json(doc, ["properties"], "{}")),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", crm_no_aliases(), false)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("custom_object_records", cols, params)?
+}
+
+priv fn crm_sync_associations(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let assoc_key = j_first_str(doc, ["associationKey", "association_key", "key"], id)
+    let wcols: Vec<str> = ["location_id", "association_key"]
+    let wvals: Vec<str> = [lid.clone(), assoc_key.clone()]
+    let row_id = db.resolve_unique("associations", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "association_key", "first_object_key", "second_object_key", "first_object_label",
+        "second_object_label", "association_type", "payload_json", "created_at", "updated_at",
+    ]
+    let atype_allowed: Vec<str> = ["SYSTEM_DEFINED", "USER_DEFINED"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(assoc_key),
+        v_text(j_first_str(doc, ["firstObjectKey", "first_object_key"], "contact")),
+        v_text(j_first_str(doc, ["secondObjectKey", "second_object_key"], "custom_object")),
+        v_text(j_first_str(doc, ["firstObjectLabel", "first_object_label"], "")),
+        v_text(j_first_str(doc, ["secondObjectLabel", "second_object_label"], "")),
+        v_text(j_enum(j_first_opt_str(doc, ["associationType", "association_type"]), atype_allowed, "USER_DEFINED", crm_no_aliases(), true)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("associations", cols, params)?
+}
+
+priv fn crm_sync_association_relations(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let .Some(aid) = ensure_association(mut db, j_first_opt_str(doc, ["associationId", "association_id"]), .Some(lid.clone()))? else {
+        return
+    }
+    let first = j_first_str(doc, ["firstRecordId", "first_record_id"], "")
+    let second = j_first_str(doc, ["secondRecordId", "second_record_id"], "")
+    let wcols: Vec<str> = ["association_id", "first_record_id", "second_record_id"]
+    let wvals: Vec<str> = [aid.clone(), first.clone(), second.clone()]
+    let row_id = db.resolve_unique("association_relations", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "association_id", "first_record_id", "second_record_id", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(aid),
+        v_text(first),
+        v_text(second),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("association_relations", cols, params)?
+}
+
+priv fn crm_sync_scoring_profiles(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "description", "target_object", "rules_json", "is_active", "payload_json", "created_at", "updated_at",
+    ]
+    let target_allowed: Vec<str> = ["contact", "opportunity", "company"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Scoring Profile")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_text(j_enum(j_first_opt_str(doc, ["targetObject", "target_object"]), target_allowed, "contact", crm_no_aliases(), false)),
+        v_text(j_first_json(doc, ["rules"], "[]")),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("scoring_profiles", cols, params)?
+}
+
+priv fn crm_sync_deleted_contacts(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let deleted_by: Option<str> = if j_first_opt_str(doc, ["deletedBy", "deleted_by"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let snapshot_json = match crm_first_non_null_val(doc, ["snapshot"]) {
+        .Some(sv) => j_val_to_json(sv, "{}"),
+        .None => j_encode(doc),
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "original_contact_id", "deleted_by", "email", "phone", "full_name", "reason",
+        "snapshot_json", "deleted_at", "restorable_until", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["originalContactId", "original_contact_id", "contactId"], id)),
+        v_opt_text(deleted_by),
+        v_opt_text(j_opt_str_field(doc, "email")),
+        v_opt_text(j_opt_str_field(doc, "phone")),
+        v_opt_text(j_first_opt_str(doc, ["fullName", "name"])),
+        v_opt_text(j_opt_str_field(doc, "reason")),
+        v_text(snapshot_json),
+        v_text(j_first_iso(doc, ["deletedAt", "deleted_at"], ts)),
+        v_opt_text(j_first_opt_str(doc, ["restorableUntil", "restorable_until"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("deleted_contacts", cols, params)?
+}
+
+priv fn crm_sync_bulk_actions(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let created_by: Option<str> = if j_first_opt_str(doc, ["createdBy", "created_by"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let action_allowed: Vec<str> = [
+        "import", "export", "tag_add", "tag_remove", "delete", "email_blast", "sms_blast", "workflow_add", "field_update",
+    ]
+    let action_aliases: Vec<(str, str)> = [
+        ("tags", "tag_add"),
+        ("email", "email_blast"),
+        ("sms", "sms_blast"),
+        ("workflow", "workflow_add"),
+    ]
+    let status_allowed: Vec<str> = ["queued", "processing", "completed", "partial", "failed", "cancelled"]
+    let status_aliases: Vec<(str, str)> = [
+        ("pending", "queued"),
+        ("running", "processing"),
+        ("done", "completed"),
+        ("canceled", "cancelled"),
+    ]
+    let cols: Vec<str> = [
+        "id", "location_id", "created_by", "action_type", "status", "total_count", "processed_count",
+        "failed_count", "started_at", "completed_at", "error_summary", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(created_by),
+        v_text(j_enum(j_first_opt_str(doc, ["actionType", "action_type", "type"]), action_allowed, "import", action_aliases, false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "queued", status_aliases, false)),
+        v_int(j_first_i64(doc, ["totalCount", "total_count", "total"], 0i64)),
+        v_int(j_first_i64(doc, ["processedCount", "processed_count", "processed"], 0i64)),
+        v_int(j_first_i64(doc, ["failedCount", "failed_count", "failed"], 0i64)),
+        v_opt_text(j_first_opt_str(doc, ["startedAt", "started_at"])),
+        v_opt_text(j_first_opt_str(doc, ["completedAt", "completed_at"])),
+        v_opt_text(j_first_opt_str(doc, ["errorSummary", "error_summary"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("bulk_actions", cols, params)?
+}
+
+pub fn sync_crm_collection(
+    mut db: ExportDb,
+    col: str,
+    doc: std.json.Value,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match col {
+        "principals" => { sync_principal(mut db, doc)?; true },
+        "location_meta" => { crm_sync_location_meta(mut db, doc)?; true },
+        "companies" => { crm_sync_companies(mut db, doc)?; true },
+        "locations" => { crm_sync_locations(mut db, doc)?; true },
+        "users" => { crm_sync_users(mut db, doc)?; true },
+        "location_users" => { crm_sync_location_users(mut db, doc)?; true },
+        "businesses" => { crm_sync_businesses(mut db, doc)?; true },
+        "contacts" => { crm_sync_contacts(mut db, doc)?; true },
+        "tags" => { crm_sync_tags(mut db, doc)?; true },
+        "contact_tags" => { crm_sync_contact_tags_row(mut db, doc)?; true },
+        "notes" | "contact_notes" => { crm_sync_contact_notes(mut db, doc)?; true },
+        "tasks" | "contact_tasks" => { crm_sync_contact_tasks(mut db, doc)?; true },
+        "contact_followers" => { crm_sync_contact_followers_row(mut db, doc)?; true },
+        "smart_lists" => { crm_sync_smart_lists(mut db, doc)?; true },
+        "custom_fields" => { crm_sync_custom_fields(mut db, doc)?; true },
+        "contact_custom_field_values" => { crm_sync_contact_cfv_row(mut db, doc)?; true },
+        "custom_values" => { crm_sync_custom_values(mut db, doc)?; true },
+        "custom_objects" => { crm_sync_custom_objects(mut db, doc)?; true },
+        "custom_object_records" => { crm_sync_custom_object_records(mut db, doc)?; true },
+        "associations" => { crm_sync_associations(mut db, doc)?; true },
+        "association_relations" => { crm_sync_association_relations(mut db, doc)?; true },
+        "scoring_profiles" => { crm_sync_scoring_profiles(mut db, doc)?; true },
+        "deleted_contacts" => { crm_sync_deleted_contacts(mut db, doc)?; true },
+        "bulk_actions" => { crm_sync_bulk_actions(mut db, doc)?; true },
+        _ => false,
+    }
+}

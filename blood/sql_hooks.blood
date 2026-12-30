@@ -1,0 +1,704 @@
+namespace ghl_export
+
+priv fn hk_norm_email(s: str) -> str {
+    ascii_lower(s.trim())
+}
+
+priv fn hk_norm_phone(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c = b[i]
+        let keep = (c >= 48u8 && c <= 57u8) || c == 43u8
+        if keep {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hk_split_ws(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..b.len {
+        let c = b[i]
+        let is_ws = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+        if is_ws {
+            if !cur.is_empty() {
+                let tok = cur.to_str() ?? ""
+                if !tok.is_empty() {
+                    parts.push(move tok)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if !cur.is_empty() {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            parts.push(move tok)
+        }
+    }
+    parts
+}
+
+priv fn hk_path_opt_str(doc: std.json.Value, k1: str, k2: str) -> Option<str> {
+    if j_get_path(doc, k1, k2) is .Some(fv) {
+        j_val_to_opt_nonempty(fv)
+    } else {
+        .None
+    }
+}
+
+priv fn hk_empty_list() -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    j_list(move items)
+}
+
+priv fn hk_parse_list_or_empty(raw: str) -> std.json.Value {
+    if j_parse(raw) is .Some(v) {
+        if j_is_list(v) {
+            return v
+        }
+    }
+    hk_empty_list()
+}
+
+priv fn hk_wf_matches_form(triggers_raw: str, nodes_raw: str) -> bool {
+    if j_parse(triggers_raw) is .Some(tv) {
+        for t in j_as_list(tv) {
+            let t_type = ascii_lower(j_first_str(t, ["type", "triggerType", "name"], "").trim())
+            if t_type == "form_submitted" || t_type == "form submitted" {
+                return true
+            }
+        }
+    }
+    if j_parse(nodes_raw) is .Some(nv) {
+        for n in j_as_list(nv) {
+            if j_first_str(n, ["type"], "") == "trigger" {
+                let cfg_type = ascii_lower((hk_path_opt_str(n, "config", "triggerType") ?? "").trim())
+                if cfg_type == "form_submitted" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn hk_has_row_by_name(mut db: ExportDb, table: str, location_id: str, name: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(location_id), v_text(name)]
+    let r = try {
+        db.query_params(
+            "SELECT 1 FROM $table WHERE location_id = ? AND LOWER(name) = LOWER(?) LIMIT 1",
+            params.view_of(),
+        )?
+    }
+    match r {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+priv fn hk_has_custom_field(mut db: ExportDb, location_id: str, model: str, field_key: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(location_id), v_text(model), v_text(field_key)]
+    let r = try {
+        db.query_params(
+            "SELECT 1 FROM custom_fields WHERE location_id = ? AND model = ? AND field_key = ? LIMIT 1",
+            params.view_of(),
+        )?
+    }
+    match r {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+priv fn hk_form_submission(
+    mut db: ExportDb,
+    doc: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let doc_id = j_opt_str_field(doc, "id") ?? ""
+    if doc_id.is_empty() { return }
+    let location_id = j_first_str(doc, ["locationId", "location_id"], DEFAULT_LOCATION_ID)
+    let contact_id = j_first_opt_str(doc, ["contactId", "contact_id"])
+
+    if contact_id is .None {
+        let raw_email = j_opt_str_field(doc, "email") ?? (hk_path_opt_str(doc, "others", "email") ?? "")
+        let raw_phone = j_opt_str_field(doc, "phone") ?? (hk_path_opt_str(doc, "others", "phone") ?? "")
+        let email = hk_norm_email(raw_email)
+        let phone = hk_norm_phone(raw_phone)
+
+        if !email.is_empty() || !phone.is_empty() {
+            let existing: Option<str> = .None
+            if !email.is_empty() {
+                let qp: Vec<bsqlite.OwnedVal> = [v_text(location_id), v_text(email)]
+                existing = db.query_one_str(
+                    "SELECT id FROM contacts WHERE location_id = ? AND LOWER(email) = ? LIMIT 1",
+                    qp.view_of(),
+                )
+            }
+            if existing is .None {
+                if !phone.is_empty() {
+                    let qp: Vec<bsqlite.OwnedVal> = [v_text(location_id), v_text(phone)]
+                    existing = db.query_one_str(
+                        "SELECT id FROM contacts WHERE location_id = ? AND REPLACE(REPLACE(REPLACE(REPLACE(phone, \x27 \x27, \x27\x27), \x27-\x27, \x27\x27), \x27(\x27, \x27\x27), \x27)\x27, \x27\x27) = ? LIMIT 1",
+                        qp.view_of(),
+                    )
+                }
+            }
+
+            if existing is .Some(found_id) {
+                contact_id = .Some(found_id.clone())
+            } else {
+                let raw_name = (j_first_opt_str(doc, ["name", "fullName"]) ?? (hk_path_opt_str(doc, "others", "name") ?? "")).trim()
+                let name_parts = hk_split_ws(raw_name)
+                let first_part = if name_parts.len() > 0u64 { name_parts[0].clone() } else { "" }
+                let rest_vec: Vec<str> = []
+                if name_parts.len() > 1u64 {
+                    for i in 1u64..name_parts.len() {
+                        rest_vec.push(name_parts[i].clone())
+                    }
+                }
+                let rest_part = std.text.join(rest_vec, " ")
+                let first_name = (j_opt_str_field(doc, "firstName") ?? (hk_path_opt_str(doc, "others", "firstName") ?? first_part)).trim()
+                let last_name = (j_opt_str_field(doc, "lastName") ?? (hk_path_opt_str(doc, "others", "lastName") ?? rest_part)).trim()
+                let combined_vec: Vec<str> = []
+                if !first_name.is_empty() { combined_vec.push(first_name.clone()) }
+                if !last_name.is_empty() { combined_vec.push(last_name.clone()) }
+                let combined = std.text.join(combined_vec, " ").trim()
+                let full_name = if !raw_name.is_empty() {
+                    raw_name
+                } else if !combined.is_empty() {
+                    combined
+                } else if !email.is_empty() {
+                    email
+                } else {
+                    phone
+                }
+                let ts = now_iso()
+                let new_id = "cnt_fs_${random_base62(10u64)}"
+                let cb = std.json.object()
+                cb.push("id", j_str(new_id))
+                cb.push("locationId", j_str(location_id))
+                cb.push("firstName", j_str(first_name))
+                cb.push("lastName", j_str(last_name))
+                cb.push("name", j_str(full_name))
+                cb.push("contactName", j_str(full_name))
+                cb.push("email", j_str(raw_email))
+                cb.push("phone", j_str(raw_phone))
+                cb.push("source", j_str("Form Submission"))
+                cb.push("tags", j_str_list(["form-submission"]))
+                cb.push("dateAdded", j_str(ts))
+                cb.push("dateUpdated", j_str(ts))
+                let created = put_synced_doc(mut db, "contacts", cb.finish())?
+                contact_id = .Some(j_opt_str_field(created, "id") ?? new_id)
+            }
+
+            if contact_id is .Some(cid) {
+                let ts_u = now_iso()
+                let up_p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(ts_u), v_text(doc_id)]
+                let _ = db.exec_params(
+                    "UPDATE form_submissions SET contact_id = ?, updated_at = ? WHERE id = ?",
+                    up_p.view_of(),
+                )?
+                if db.doc_get("form_submissions", doc_id) is .Some(cur_fs) {
+                    let same = match j_opt_str_field(cur_fs, "contactId") {
+                        .Some(existing_cid) => existing_cid == cid,
+                        .None => false,
+                    }
+                    if !same {
+                        let pb = std.json.object()
+                        pb.push("contactId", j_str(cid))
+                        pb.push("updatedAt", j_str(now_iso()))
+                        let _ = db.doc_patch_raw("form_submissions", doc_id, pb.finish())?
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(final_cid) = contact_id else { return }
+
+    let wfp: Vec<bsqlite.OwnedVal> = [v_text(location_id)]
+    let wf_rs = db.query_params(
+        "SELECT id, name, triggers_json, nodes_json FROM workflows WHERE location_id = ? AND status = \x27published\x27",
+        wfp.view_of(),
+    )?
+    let ts = now_iso()
+    for row in wf_rs.rows {
+        if row.vals.len() < 4 { continue }
+        let .Some(wf_id) = row.vals[0].as_str() else { continue }
+        let trig_raw = row.vals[2].as_str() ?? "[]"
+        let nodes_raw = row.vals[3].as_str() ?? "[]"
+        if !hk_wf_matches_form(trig_raw, nodes_raw) { continue }
+
+        let enroll_id = hash_id("wfe", "$wf_id:$doc_id")
+        let ep: Vec<bsqlite.OwnedVal> = [v_text(enroll_id)]
+        let exists_rs = db.query_params(
+            "SELECT 1 FROM workflow_enrollments WHERE id = ?",
+            ep.view_of(),
+        )?
+        if !exists_rs.is_empty() { continue }
+
+        let eb = std.json.object()
+        eb.push("id", j_str(enroll_id))
+        eb.push("locationId", j_str(location_id))
+        eb.push("workflowId", j_str(wf_id))
+        eb.push("contactId", j_str(final_cid))
+        eb.push("status", j_str("active"))
+        eb.push("currentNodeId", j_str("n_trigger"))
+        eb.push("enrolledAt", j_str(ts))
+        eb.push("submissionId", j_str(doc_id))
+        eb.push("triggerType", j_str("form_submitted"))
+        eb.push("createdAt", j_str(ts))
+        eb.push("updatedAt", j_str(ts))
+        let _ = put_synced_doc(mut db, "workflow_enrollments", eb.finish())?
+
+        let log_id = hash_id("wfl", "$enroll_id:trigger")
+        let lb = std.json.object()
+        lb.push("id", j_str(log_id))
+        lb.push("locationId", j_str(location_id))
+        lb.push("workflowId", j_str(wf_id))
+        lb.push("enrollmentId", j_str(enroll_id))
+        lb.push("contactId", j_str(final_cid))
+        lb.push("nodeId", j_str("n_trigger"))
+        lb.push("actionType", j_str("form_submitted"))
+        lb.push("status", j_str("executed"))
+        lb.push("message", j_str("Enrolled via form submission $doc_id"))
+        lb.push("durationMs", j_i64(0i64))
+        lb.push("executedAt", j_str(ts))
+        lb.push("createdAt", j_str(ts))
+        lb.push("updatedAt", j_str(ts))
+        let _ = put_synced_doc(mut db, "workflow_execution_logs", lb.finish())?
+    }
+}
+
+priv fn hk_message(
+    mut db: ExportDb,
+    doc: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(conv_id) = j_first_opt_str(doc, ["conversationId", "conversation_id"]) else { return }
+    let dir_low = ascii_lower(j_first_str(doc, ["direction"], "outbound"))
+    let is_inbound = dir_low == "inbound"
+    let dir_val = if is_inbound { "inbound" } else { "outbound" }
+    let body = j_first_str(doc, ["body", "message", "html"], "")
+    let message_type = j_first_str(doc, ["messageType", "message_type"], "TYPE_SMS")
+    let ts = now_iso()
+    let message_date = j_first_iso(doc, ["dateAdded", "createdAt", "created_at"], ts)
+
+    let qp: Vec<bsqlite.OwnedVal> = [v_text(conv_id)]
+    let rs = db.query_params("SELECT id, unread_count FROM conversations WHERE id = ?", qp.view_of())?
+    if rs.is_empty() { return }
+    let cur_unread = if rs.rows[0].vals.len() > 1 {
+        rs.rows[0].vals[1].as_i64() ?? 0i64
+    } else {
+        0i64
+    }
+    let next_unread = if is_inbound { cur_unread + 1i64 } else { cur_unread }
+
+    let up_p: Vec<bsqlite.OwnedVal> = [
+        v_text(body),
+        v_text(message_type),
+        v_text(dir_val),
+        v_text(message_date),
+        v_int(next_unread),
+        v_text(ts),
+        v_text(conv_id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE conversations SET last_message_body = ?, last_message_type = ?, last_message_direction = ?, last_message_date = ?, unread_count = ?, updated_at = ? WHERE id = ?",
+        up_p.view_of(),
+    )?
+
+    if db.doc_has("conversations", conv_id) {
+        let msg_ms: i64 = match (try { std.time.parse_rfc3339(message_date)? }) {
+            .Ok(t) => t.ns / 1_000_000i64,
+            .Err(_) => now_ms(),
+        }
+        let pb = std.json.object()
+        pb.push("lastMessageBody", j_str(body))
+        pb.push("lastMessageType", j_str(message_type))
+        pb.push("lastMessageDirection", j_str(dir_val))
+        pb.push("lastMessageDate", j_i64(msg_ms))
+        pb.push("unreadCount", j_i64(next_unread))
+        pb.push("dateUpdated", j_str(ts))
+        let _ = db.doc_patch_raw("conversations", conv_id, pb.finish())?
+    }
+}
+
+priv fn hk_payment_transaction(
+    mut db: ExportDb,
+    doc: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(inv_id) = j_first_opt_str(doc, ["invoiceId", "invoice_id"]) else { return }
+    let status = ascii_lower(j_first_str(doc, ["status"], ""))
+    if status != "succeeded" { return }
+
+    let qp: Vec<bsqlite.OwnedVal> = [v_text(inv_id)]
+    let rs = db.query_params("SELECT id, total, status FROM invoices WHERE id = ?", qp.view_of())?
+    if rs.is_empty() { return }
+
+    let paid_amount: f64 = if rs.rows[0].vals.len() > 1 {
+        match rs.rows[0].vals[1].as_f64() {
+            .Some(f) => f,
+            .None => match rs.rows[0].vals[1].as_i64() {
+                .Some(n) => n.to_f64(),
+                .None => j_first_f64(doc, ["amount"], 0.0f64),
+            },
+        }
+    } else {
+        j_first_f64(doc, ["amount"], 0.0f64)
+    }
+
+    let ts = now_iso()
+    let up_p: Vec<bsqlite.OwnedVal> = [v_real(paid_amount), v_text(ts), v_text(ts), v_text(inv_id)]
+    let _ = db.exec_params(
+        "UPDATE invoices SET status = \x27paid\x27, amount_due = 0, amount_paid = ?, paid_at = ?, updated_at = ? WHERE id = ?",
+        up_p.view_of(),
+    )?
+
+    if db.doc_has("invoices", inv_id) {
+        let pb = std.json.object()
+        pb.push("status", j_str("paid"))
+        pb.push("amountDue", j_i64(0i64))
+        pb.push("amountPaid", j_f64(paid_amount))
+        pb.push("paidAt", j_str(ts))
+        pb.push("updatedAt", j_str(ts))
+        let _ = db.doc_patch_raw("invoices", inv_id, pb.finish())?
+    }
+}
+
+priv fn hk_snapshot_deployment(
+    mut db: ExportDb,
+    doc: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let doc_id = j_opt_str_field(doc, "id") ?? ""
+    let .Some(snapshot_id) = j_first_opt_str(doc, ["snapshotId", "snapshot_id"]) else { return }
+    let .Some(target_lid) = j_first_opt_str(doc, ["targetLocationId", "target_location_id", "locationId", "location_id"]) else { return }
+
+    let snap_doc = db.doc_get("snapshots", snapshot_id)
+    let sqp: Vec<bsqlite.OwnedVal> = [v_text(snapshot_id)]
+    let snap_rs = db.query_params("SELECT source_location_id, payload_json FROM snapshots WHERE id = ?", sqp.view_of())?
+    if snap_doc is .None {
+        if snap_rs.is_empty() { return }
+    }
+
+    let row_src_lid: Option<str> = if !snap_rs.is_empty() && snap_rs.rows[0].vals.len() > 0 {
+        snap_rs.rows[0].vals[0].as_str()
+    } else {
+        .None
+    }
+    let row_payload_raw: str = if !snap_rs.is_empty() && snap_rs.rows[0].vals.len() > 1 {
+        snap_rs.rows[0].vals[1].as_str() ?? "{}"
+    } else {
+        "{}"
+    }
+
+    let snap_payload = match snap_doc {
+        .Some(sd) => sd,
+        .None => j_parse_or_obj(row_payload_raw),
+    }
+    let source_lid: Option<str> = match j_first_opt_str(snap_payload, ["sourceLocationId", "source_location_id"]) { .Some(v) => .Some(v), .None => row_src_lid }
+    let assets = j_get(snap_payload, "assets") ?? std.json.object().finish()
+    let ts = now_iso()
+
+    let cloned_pipes: i64 = 0i64
+    let cloned_wfs: i64 = 0i64
+    let cloned_forms: i64 = 0i64
+    let cloned_cfs: i64 = 0i64
+
+    // 1. Pipelines from snapshot.assets
+    for p in j_list_field(assets, "pipelines") {
+        let name = j_first_str(p, ["name"], "Snapshot Pipeline")
+        if hk_has_row_by_name(mut db, "pipelines", target_lid, name) { continue }
+        let new_pipe_id = hash_id("pipe_snap", "$snapshot_id:$target_lid:$name")
+        let raw_stages = j_list_field(p, "stages")
+        let stages_vec: Vec<std.json.Value> = []
+        let idx_i64: i64 = 0i64
+        for st in raw_stages {
+            let sb = std.json.object()
+            if st is .Str { value } {
+                let st_id = hash_id("stg_snap", "$new_pipe_id:$idx_i64:$value")
+                sb.push("id", j_str(st_id))
+                sb.push("name", j_str(value))
+                sb.push("position", j_i64(idx_i64))
+            } else {
+                let st_name = j_first_str(st, ["name"], "Stage ${idx_i64 + 1i64}")
+                let st_pos = j_first_i64(st, ["position"], idx_i64)
+                let st_id = hash_id("stg_snap", "$new_pipe_id:$idx_i64:$st_name")
+                sb.push("id", j_str(st_id))
+                sb.push("name", j_str(st_name))
+                sb.push("position", j_i64(st_pos))
+            }
+            stages_vec.push(sb.finish())
+            idx_i64 += 1i64
+        }
+        let pb = std.json.object()
+        pb.push("id", j_str(new_pipe_id))
+        pb.push("locationId", j_str(target_lid))
+        pb.push("name", j_str(name))
+        pb.push("stages", j_list(move stages_vec))
+        pb.push("dateAdded", j_str(ts))
+        pb.push("dateUpdated", j_str(ts))
+        let _ = put_synced_doc(mut db, "pipelines", pb.finish())?
+        cloned_pipes += 1i64
+    }
+
+    // 2. Workflows from snapshot.assets
+    for w in j_list_field(assets, "workflows") {
+        let name = j_first_str(w, ["name"], "Snapshot Workflow")
+        if hk_has_row_by_name(mut db, "workflows", target_lid, name) { continue }
+        let new_wf_id = hash_id("wf_snap", "$snapshot_id:$target_lid:$name")
+        let trig_val = match j_get(w, "triggers") {
+            .Some(v) => if j_is_list(v) { v } else { hk_empty_list() },
+            .None => hk_empty_list(),
+        }
+        let nodes_val = match j_get(w, "nodes") {
+            .Some(v) => if j_is_list(v) { v } else { hk_empty_list() },
+            .None => hk_empty_list(),
+        }
+        let edges_val = match j_get(w, "edges") {
+            .Some(v) => if j_is_list(v) { v } else { hk_empty_list() },
+            .None => hk_empty_list(),
+        }
+        let wb = std.json.object()
+        wb.push("id", j_str(new_wf_id))
+        wb.push("locationId", j_str(target_lid))
+        wb.push("name", j_str(name))
+        wb.push("status", j_str(j_first_str(w, ["status"], "draft")))
+        wb.push("version", j_i64(j_first_i64(w, ["version"], 1i64)))
+        wb.push("triggers", trig_val)
+        wb.push("nodes", nodes_val)
+        wb.push("edges", edges_val)
+        wb.push("createdAt", j_str(ts))
+        wb.push("updatedAt", j_str(ts))
+        let _ = put_synced_doc(mut db, "workflows", wb.finish())?
+        cloned_wfs += 1i64
+    }
+
+    // 3. Forms from snapshot.assets
+    for f in j_list_field(assets, "forms") {
+        let name = j_first_str(f, ["name"], "Snapshot Form")
+        if hk_has_row_by_name(mut db, "forms", target_lid, name) { continue }
+        let new_form_id = hash_id("form_snap", "$snapshot_id:$target_lid:$name")
+        let fields_val = match j_get(f, "fields") {
+            .Some(v) => if j_is_list(v) { v } else { hk_empty_list() },
+            .None => hk_empty_list(),
+        }
+        let fb = std.json.object()
+        fb.push("id", j_str(new_form_id))
+        fb.push("locationId", j_str(target_lid))
+        fb.push("name", j_str(name))
+        fb.push("submitButtonText", j_str(j_first_str(f, ["submitButtonText", "submit_button_text"], "Submit")))
+        fb.push("fields", fields_val)
+        fb.push("createdAt", j_str(ts))
+        fb.push("updatedAt", j_str(ts))
+        let _ = put_synced_doc(mut db, "forms", fb.finish())?
+        cloned_forms += 1i64
+    }
+
+    // 4. Custom fields from snapshot.assets
+    let asset_fields: Vec<std.json.Value> = match j_get(assets, "customFields") {
+        .Some(v) => if j_is_list(v) { j_as_list(v) } else { j_list_field(assets, "custom_fields") },
+        .None => j_list_field(assets, "custom_fields"),
+    }
+    for cf in asset_fields {
+        let field_key = j_first_str(cf, ["fieldKey", "field_key", "key", "name"], "").trim()
+        if field_key.is_empty() { continue }
+        let model = j_first_str(cf, ["model"], "contact")
+        if hk_has_custom_field(mut db, target_lid, model, field_key) { continue }
+        let new_cf_id = hash_id("cf_snap", "$snapshot_id:$target_lid:$model:$field_key")
+        let opts_val = match j_get(cf, "picklistOptions") {
+            .Some(v) => if j_is_list(v) { v } else { hk_empty_list() },
+            .None => hk_empty_list(),
+        }
+        let cfb = std.json.object()
+        cfb.push("id", j_str(new_cf_id))
+        cfb.push("locationId", j_str(target_lid))
+        cfb.push("name", j_str(j_first_str(cf, ["name"], field_key)))
+        cfb.push("fieldKey", j_str(field_key))
+        cfb.push("model", j_str(model))
+        cfb.push("dataType", j_str(j_first_str(cf, ["dataType", "data_type"], "TEXT")))
+        cfb.push("placeholder", j_str(j_first_str(cf, ["placeholder"], "")))
+        cfb.push("position", j_i64(j_first_i64(cf, ["position"], 0i64)))
+        cfb.push("picklistOptions", opts_val)
+        cfb.push("createdAt", j_str(ts))
+        cfb.push("updatedAt", j_str(ts))
+        let _ = put_synced_doc(mut db, "custom_fields", cfb.finish())?
+        cloned_cfs += 1i64
+    }
+
+    // 5. Clone from sourceLocationId if specified on the snapshot
+    if source_lid is .Some(src_lid) {
+        if !src_lid.is_empty() && src_lid != target_lid {
+            let sp_params: Vec<bsqlite.OwnedVal> = [v_text(src_lid)]
+            let src_pipes = db.query_params("SELECT id, name FROM pipelines WHERE location_id = ?", sp_params.view_of())?
+            for sp in src_pipes.rows {
+                if sp.vals.len() < 2 { continue }
+                let .Some(sp_id) = sp.vals[0].as_str() else { continue }
+                let sp_name = sp.vals[1].as_str() ?? "Snapshot Pipeline"
+                if hk_has_row_by_name(mut db, "pipelines", target_lid, sp_name) { continue }
+                let new_pipe_id = hash_id("pipe_snap", "$snapshot_id:$target_lid:$sp_id")
+                let st_p: Vec<bsqlite.OwnedVal> = [v_text(sp_id)]
+                let src_stages = db.query_params(
+                    "SELECT id, name, position FROM pipeline_stages WHERE pipeline_id = ? ORDER BY position ASC",
+                    st_p.view_of(),
+                )?
+                let stages_vec: Vec<std.json.Value> = []
+                let sidx: u64 = 0u64
+                for srow in src_stages.rows {
+                    if srow.vals.len() < 3 {
+                        sidx += 1u64
+                        continue
+                    }
+                    let s_orig_id = srow.vals[0].as_str() ?? "$sidx"
+                    let s_name = srow.vals[1].as_str() ?? "Stage ${sidx + 1u64}"
+                    let s_pos = srow.vals[2].as_i64() ?? sidx.to_i64()
+                    let sb = std.json.object()
+                    sb.push("id", j_str(hash_id("stg_snap", "$new_pipe_id:$s_orig_id")))
+                    sb.push("name", j_str(s_name))
+                    sb.push("position", j_i64(s_pos))
+                    stages_vec.push(sb.finish())
+                    sidx += 1u64
+                }
+                let pb = std.json.object()
+                pb.push("id", j_str(new_pipe_id))
+                pb.push("locationId", j_str(target_lid))
+                pb.push("name", j_str(sp_name))
+                pb.push("stages", j_list(move stages_vec))
+                pb.push("dateAdded", j_str(ts))
+                pb.push("dateUpdated", j_str(ts))
+                let _ = put_synced_doc(mut db, "pipelines", pb.finish())?
+                cloned_pipes += 1i64
+            }
+
+            let src_wfs = db.query_params(
+                "SELECT id, name, description, status, version, triggers_json, nodes_json, edges_json, settings_json FROM workflows WHERE location_id = ?",
+                sp_params.view_of(),
+            )?
+            for sw in src_wfs.rows {
+                if sw.vals.len() < 9 { continue }
+                let .Some(sw_id) = sw.vals[0].as_str() else { continue }
+                let sw_name = sw.vals[1].as_str() ?? "Snapshot Workflow"
+                if hk_has_row_by_name(mut db, "workflows", target_lid, sw_name) { continue }
+                let new_wf_id = hash_id("wf_snap", "$snapshot_id:$target_lid:$sw_id")
+                let wb = std.json.object()
+                wb.push("id", j_str(new_wf_id))
+                wb.push("locationId", j_str(target_lid))
+                wb.push("name", j_str(sw_name))
+                wb.push("description", j_str(sw.vals[2].as_str() ?? ""))
+                wb.push("status", j_str(sw.vals[3].as_str() ?? "draft"))
+                wb.push("version", j_i64(sw.vals[4].as_i64() ?? 1i64))
+                wb.push("triggers", hk_parse_list_or_empty(sw.vals[5].as_str() ?? "[]"))
+                wb.push("nodes", hk_parse_list_or_empty(sw.vals[6].as_str() ?? "[]"))
+                wb.push("edges", hk_parse_list_or_empty(sw.vals[7].as_str() ?? "[]"))
+                wb.push("settings", j_parse_or_obj(sw.vals[8].as_str() ?? "{}"))
+                wb.push("createdAt", j_str(ts))
+                wb.push("updatedAt", j_str(ts))
+                let _ = put_synced_doc(mut db, "workflows", wb.finish())?
+                cloned_wfs += 1i64
+            }
+
+            let src_forms = db.query_params(
+                "SELECT id, name, submit_button_text, fields_json, settings_json FROM forms WHERE location_id = ?",
+                sp_params.view_of(),
+            )?
+            for sf in src_forms.rows {
+                if sf.vals.len() < 5 { continue }
+                let .Some(sf_id) = sf.vals[0].as_str() else { continue }
+                let sf_name = sf.vals[1].as_str() ?? "Snapshot Form"
+                if hk_has_row_by_name(mut db, "forms", target_lid, sf_name) { continue }
+                let new_form_id = hash_id("form_snap", "$snapshot_id:$target_lid:$sf_id")
+                let fb = std.json.object()
+                fb.push("id", j_str(new_form_id))
+                fb.push("locationId", j_str(target_lid))
+                fb.push("name", j_str(sf_name))
+                fb.push("submitButtonText", j_str(sf.vals[2].as_str() ?? "Submit"))
+                fb.push("fields", hk_parse_list_or_empty(sf.vals[3].as_str() ?? "[]"))
+                fb.push("settings", j_parse_or_obj(sf.vals[4].as_str() ?? "{}"))
+                fb.push("createdAt", j_str(ts))
+                fb.push("updatedAt", j_str(ts))
+                let _ = put_synced_doc(mut db, "forms", fb.finish())?
+                cloned_forms += 1i64
+            }
+
+            let src_fields = db.query_params(
+                "SELECT id, name, field_key, model, data_type, placeholder, position, is_required, picklist_options_json FROM custom_fields WHERE location_id = ?",
+                sp_params.view_of(),
+            )?
+            for scf in src_fields.rows {
+                if scf.vals.len() < 9 { continue }
+                let .Some(scf_id) = scf.vals[0].as_str() else { continue }
+                let scf_name = scf.vals[1].as_str() ?? scf_id
+                let scf_key = scf.vals[2].as_str() ?? ""
+                if scf_key.is_empty() { continue }
+                let scf_model = scf.vals[3].as_str() ?? "contact"
+                if hk_has_custom_field(mut db, target_lid, scf_model, scf_key) { continue }
+                let new_cf_id = hash_id("cf_snap", "$snapshot_id:$target_lid:$scf_id")
+                let cfb = std.json.object()
+                cfb.push("id", j_str(new_cf_id))
+                cfb.push("locationId", j_str(target_lid))
+                cfb.push("name", j_str(scf_name))
+                cfb.push("fieldKey", j_str(scf_key))
+                cfb.push("model", j_str(scf_model))
+                cfb.push("dataType", j_str(scf.vals[4].as_str() ?? "TEXT"))
+                cfb.push("placeholder", j_str(scf.vals[5].as_str() ?? ""))
+                cfb.push("position", j_i64(scf.vals[6].as_i64() ?? 0i64))
+                cfb.push("isRequired", j_bool((scf.vals[7].as_i64() ?? 0i64) == 1i64))
+                cfb.push("picklistOptions", hk_parse_list_or_empty(scf.vals[8].as_str() ?? "[]"))
+                cfb.push("createdAt", j_str(ts))
+                cfb.push("updatedAt", j_str(ts))
+                let _ = put_synced_doc(mut db, "custom_fields", cfb.finish())?
+                cloned_cfs += 1i64
+            }
+        }
+    }
+
+    // Persist deployment summary without re-entering
+    if !doc_id.is_empty() {
+        let sum_b = std.json.object()
+        sum_b.push("pipelines", j_i64(cloned_pipes))
+        sum_b.push("workflows", j_i64(cloned_wfs))
+        sum_b.push("forms", j_i64(cloned_forms))
+        sum_b.push("customFields", j_i64(cloned_cfs))
+        let sum_json = j_encode(sum_b.finish())
+        let up_p: Vec<bsqlite.OwnedVal> = [v_text(sum_json), v_text(ts), v_text(doc_id)]
+        let _ = db.exec_params(
+            "UPDATE snapshot_deployments SET summary_json = ?, updated_at = ? WHERE id = ?",
+            up_p.view_of(),
+        )?
+    }
+}
+
+pub fn run_relational_side_effects(
+    mut db: ExportDb,
+    col: str,
+    is_insert: bool,
+    doc: std.json.Value,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !is_insert { return }
+    let .Some(doc_id) = j_opt_str_field(doc, "id") else { return }
+    let guard_key = "$col:$doc_id"
+    if db.hook_guards.contains(guard_key) { return }
+    let _ = db.hook_guards.insert(guard_key.clone())
+
+    let res = try {
+        match col {
+            "form_submissions" => hk_form_submission(mut db, doc)?,
+            "messages" => hk_message(mut db, doc)?,
+            "payment_transactions" => hk_payment_transaction(mut db, doc)?,
+            "snapshot_deployments" => hk_snapshot_deployment(mut db, doc)?,
+            _ => (),
+        }
+        true
+    }
+    let _ = db.hook_guards.remove(guard_key)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}

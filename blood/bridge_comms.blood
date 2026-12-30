@@ -1,0 +1,1081 @@
+namespace ghl_export
+
+priv fn comms_no_aliases() -> Vec<(str, str)> {
+    let empty: Vec<(str, str)> = []
+    empty
+}
+
+priv fn comms_val_to_opt_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            if (try std.num.parse_f64(value.text)) is .Ok(f) { .Some(f) } else { .None }
+        },
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                .None
+            } else if (try std.num.parse_f64(t)) is .Ok(f) {
+                .Some(f)
+            } else {
+                .None
+            }
+        },
+        .Bool { value } => .Some(if value { 1.0f64 } else { 0.0f64 }),
+        _ => .None,
+    }
+}
+
+priv fn comms_opt_f64(doc: std.json.Value, keys: Vec<str>) -> Option<f64> {
+    for k in keys {
+        if j_get(doc, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return comms_val_to_opt_f64(fv)
+            }
+        }
+    }
+    .None
+}
+
+priv fn comms_val_to_opt_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let pi: Option<i64> = try std.num.parse_i64(value.text)
+            if pi is .Some(i) {
+                .Some(i)
+            } else if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+        },
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let pi: Option<i64> = try std.num.parse_i64(t)
+                if pi is .Some(i) {
+                    .Some(i)
+                } else if (try std.num.parse_f64(t)) is .Ok(f) {
+                    .Some(f.to_i64())
+                } else {
+                    .None
+                }
+            }
+        },
+        .Bool { value } => .Some(if value { 1i64 } else { 0i64 }),
+        _ => .None,
+    }
+}
+
+priv fn comms_opt_i64(doc: std.json.Value, keys: Vec<str>) -> Option<i64> {
+    for k in keys {
+        if j_get(doc, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return comms_val_to_opt_i64(fv)
+            }
+        }
+    }
+    .None
+}
+
+priv fn comms_path_i64(doc: std.json.Value, k1: str, k2: str) -> Option<i64> {
+    if j_get_path(doc, k1, k2) is .Some(fv) {
+        if !(fv is .Null) {
+            return comms_val_to_opt_i64(fv)
+        }
+    }
+    .None
+}
+
+priv fn comms_sync_pipeline_stages(
+    mut db: ExportDb,
+    location_id: str,
+    pipeline_id: str,
+    stages: Vec<std.json.Value>,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let kept = Set.new<str>()
+    let ts = now_iso()
+    let idx: i64 = 0i64
+    for st in stages {
+        let cur_idx = idx
+        idx = idx + 1i64
+        if !j_is_obj(st) { continue }
+        let st_name_key = j_opt_str_field(st, "name") ?? "$cur_idx"
+        let sid_init = j_opt_str_field(st, "id") ?? hash_id("stg", "${pipeline_id}:${cur_idx}:${st_name_key}")
+        let oq: Vec<bsqlite.OwnedVal> = [v_text(sid_init)]
+        let sid: str = match db.query_one_str("SELECT pipeline_id FROM pipeline_stages WHERE id = ?", oq.view_of()) {
+            .Some(existing_pid) => if existing_pid != pipeline_id {
+                hash_id("stg", "${pipeline_id}:${sid_init}")
+            } else {
+                sid_init.clone()
+            },
+            .None => sid_init.clone(),
+        }
+        let _ = kept.insert(sid.clone())
+        let stage_num = cur_idx + 1i64
+        let cols: Vec<str> = [
+            "id", "location_id", "pipeline_id", "name", "position", "show_in_funnel", "show_in_pie_chart",
+            "win_probability", "payload_json", "created_at", "updated_at",
+        ]
+        let params: Vec<bsqlite.OwnedVal> = [
+            v_text(sid),
+            v_text(location_id),
+            v_text(pipeline_id),
+            v_text(j_first_str(st, ["name"], "Stage $stage_num")),
+            v_int(j_first_i64(st, ["position"], cur_idx)),
+            v_int(j_first_bool_int(st, ["showInFunnel", "show_in_funnel"], 1i64)),
+            v_int(j_first_bool_int(st, ["showInPieChart", "show_in_pie_chart"], 1i64)),
+            v_opt_real(comms_opt_f64(st, ["winProbability", "win_probability"])),
+            v_text(j_encode(st)),
+            v_text(j_first_iso(st, ["createdAt"], ts)),
+            v_text(j_first_iso(st, ["updatedAt"], ts)),
+        ]
+        db.upsert_row("pipeline_stages", cols, params)?
+    }
+    let cq: Vec<bsqlite.OwnedVal> = [v_text(pipeline_id)]
+    let rs = db.query_params("SELECT id FROM pipeline_stages WHERE pipeline_id = ?", cq.view_of())?
+    let del_ids: Vec<str> = []
+    for row in rs.rows {
+        if row.vals.len() > 0u64 {
+            if row.vals[0].as_str() is .Some(rid) {
+                if !kept.contains(rid) {
+                    del_ids.push(rid)
+                }
+            }
+        }
+    }
+    for did in del_ids {
+        let dp: Vec<bsqlite.OwnedVal> = [v_text(did)]
+        let _ = db.exec_params("DELETE FROM pipeline_stages WHERE id = ?", dp.view_of())?
+    }
+}
+
+priv fn comms_sync_pipelines(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "description", "show_in_funnel", "show_in_pie_chart", "position",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Pipeline")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_int(j_first_bool_int(doc, ["showInFunnel", "show_in_funnel"], 1i64)),
+        v_int(j_first_bool_int(doc, ["showInPieChart", "show_in_pie_chart"], 1i64)),
+        v_int(j_first_i64(doc, ["position"], 0i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("pipelines", cols, params)?
+    if j_get(doc, "stages") is .Some(sv) {
+        if j_is_list(sv) {
+            comms_sync_pipeline_stages(mut db, lid, id, j_as_list(sv))?
+        }
+    }
+}
+
+priv fn comms_sync_pipeline_stages_row(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let pid_in = j_first_opt_str(doc, ["pipelineId", "pipeline_id"]) ?? "pipe_${lid}_default"
+    let pid = ensure_pipeline(mut db, .Some(pid_in.clone()), .Some(lid.clone()))? ?? pid_in
+    let cols: Vec<str> = [
+        "id", "location_id", "pipeline_id", "name", "position", "show_in_funnel", "show_in_pie_chart",
+        "win_probability", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(pid),
+        v_text(j_first_str(doc, ["name"], "Stage")),
+        v_int(j_first_i64(doc, ["position"], 0i64)),
+        v_int(j_first_bool_int(doc, ["showInFunnel", "show_in_funnel"], 1i64)),
+        v_int(j_first_bool_int(doc, ["showInPieChart", "show_in_pie_chart"], 1i64)),
+        v_opt_real(comms_opt_f64(doc, ["winProbability", "win_probability"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("pipeline_stages", cols, params)?
+}
+
+priv fn comms_sync_opportunity_lost_reasons(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let name = j_first_str(doc, ["name"], id)
+    let wcols: Vec<str> = ["location_id", "name"]
+    let wvals: Vec<str> = [lid.clone(), name.clone()]
+    let row_id = db.resolve_unique("opportunity_lost_reasons", wcols, wvals, id) ?? id.clone()
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "position", "is_active", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_text(name),
+        v_int(j_first_i64(doc, ["position"], 0i64)),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("opportunity_lost_reasons", cols, params)?
+}
+
+priv fn comms_sync_opportunities(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let pid_in = j_first_opt_str(doc, ["pipelineId", "pipeline_id"]) ?? "pipe_${lid}_default"
+    let pid = ensure_pipeline(mut db, .Some(pid_in.clone()), .Some(lid.clone()))? ?? pid_in
+    let sid_in = j_first_opt_str(doc, ["pipelineStageId", "pipeline_stage_id"]) ?? "stg_${pid}_default"
+    let sid = ensure_pipeline_stage(mut db, .Some(sid_in.clone()), .Some(pid.clone()), .Some(lid.clone()))? ?? sid_in
+    let cid_in = j_first_opt_str(doc, ["contactId", "contact_id"]) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in.clone()), .Some(lid.clone()))? ?? cid_in
+    let assigned_to: Option<str> = if j_first_opt_str(doc, ["assignedTo", "assigned_to"]) is .Some(a) {
+        ensure_user(mut db, .Some(a), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let lost_reason_id: Option<str> = if j_first_opt_str(doc, ["lostReasonId", "lost_reason_id"]) is .Some(r) {
+        ensure_lost_reason(mut db, .Some(r), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "pipeline_id", "pipeline_stage_id", "contact_id", "assigned_to", "lost_reason_id",
+        "name", "status", "monetary_value", "currency", "source", "last_status_change_at", "last_stage_change_at",
+        "closed_at", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["open", "won", "lost", "abandoned"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(pid),
+        v_text(sid),
+        v_text(cid),
+        v_opt_text(assigned_to),
+        v_opt_text(lost_reason_id),
+        v_text(j_first_str(doc, ["name"], "Opportunity")),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "open", comms_no_aliases(), false)),
+        v_real(j_first_f64(doc, ["monetaryValue", "monetary_value", "value"], 0.0f64)),
+        v_text(j_first_str(doc, ["currency"], "USD")),
+        v_text(j_first_str(doc, ["source"], "GoHighLevel")),
+        v_opt_text(j_first_opt_str(doc, ["lastStatusChangeAt", "last_status_change_at"])),
+        v_opt_text(j_first_opt_str(doc, ["lastStageChangeAt", "last_stage_change_at"])),
+        v_opt_text(j_first_opt_str(doc, ["closedAt", "closed_at"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("opportunities", cols, params)?
+}
+
+priv fn comms_sync_conversations(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cid_in = j_first_opt_str(doc, ["contactId", "contact_id"]) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in.clone()), .Some(lid.clone()))? ?? cid_in
+    let assigned_to: Option<str> = if j_first_opt_str(doc, ["assignedTo", "assigned_to"]) is .Some(a) {
+        ensure_user(mut db, .Some(a), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let allowed_types: Vec<str> = [
+        "TYPE_SMS", "TYPE_EMAIL", "TYPE_CALL", "TYPE_WHATSAPP",
+        "TYPE_FACEBOOK", "TYPE_INSTAGRAM", "TYPE_LIVE_CHAT",
+        "TYPE_WEBCHAT", "TYPE_GMB", "TYPE_CUSTOM", "TYPE_PHONE",
+    ]
+    let type_aliases: Vec<(str, str)> = [
+        ("sms", "TYPE_SMS"),
+        ("email", "TYPE_EMAIL"),
+        ("call", "TYPE_CALL"),
+        ("whatsapp", "TYPE_WHATSAPP"),
+        ("fb", "TYPE_FACEBOOK"),
+        ("ig", "TYPE_INSTAGRAM"),
+        ("live_chat", "TYPE_LIVE_CHAT"),
+        ("webchat", "TYPE_WEBCHAT"),
+        ("phone", "TYPE_PHONE"),
+    ]
+    let status_allowed: Vec<str> = ["open", "closed", "snoozed", "archived", "unread", "read", "starred"]
+    let dir_allowed: Vec<str> = ["inbound", "outbound"]
+    let lmd_norm = j_enum(
+        j_first_opt_str(doc, ["lastMessageDirection", "last_message_direction"]),
+        dir_allowed,
+        "",
+        comms_no_aliases(),
+        false,
+    )
+    let last_msg_dir: Option<str> = if lmd_norm.is_empty() { .None } else { .Some(lmd_norm) }
+
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "assigned_to", "conversation_type", "status", "starred",
+        "unread_count", "last_message_body", "last_message_type", "last_message_direction", "last_message_date",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cid),
+        v_opt_text(assigned_to),
+        v_text(j_enum(j_first_opt_str(doc, ["conversationType", "conversation_type", "type", "lastMessageType"]), allowed_types, "TYPE_SMS", type_aliases, true)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "open", comms_no_aliases(), false)),
+        v_int(j_bool_int(doc, "starred", 0i64)),
+        v_int(j_first_i64(doc, ["unreadCount", "unread_count"], 0i64)),
+        v_text(j_first_str(doc, ["lastMessageBody", "last_message_body"], "")),
+        v_text(j_first_str(doc, ["lastMessageType", "last_message_type"], "TYPE_SMS")),
+        v_opt_text(last_msg_dir),
+        v_opt_text(j_first_opt_iso(doc, ["lastMessageDate", "last_message_date"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("conversations", cols, params)?
+}
+
+priv fn comms_sync_messages(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cid_in = j_first_opt_str(doc, ["contactId", "contact_id"]) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in.clone()), .Some(lid.clone()))? ?? cid_in
+    let cvid_in = j_first_opt_str(doc, ["conversationId", "conversation_id"]) ?? "conv_${lid}_${cid}"
+    let cvid = ensure_conversation(mut db, .Some(cvid_in.clone()), .Some(lid.clone()), .Some(cid.clone()))? ?? cvid_in
+    let uid: Option<str> = if j_first_opt_str(doc, ["userId", "user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+
+    let numeric_type: i64 = match comms_opt_i64(doc, ["numericType", "numeric_type"]) {
+        .Some(n) => n,
+        .None => match j_get(doc, "type") {
+            .Some(tv) => if tv is .Number { .. } { j_val_to_i64(tv, 2i64) } else { 2i64 },
+            .None => 2i64,
+        },
+    }
+
+    let msg_type_raw: Option<str> = match j_first_opt_str(doc, ["messageType", "message_type"]) {
+        .Some(mt) => .Some(mt),
+        .None => match j_get(doc, "type") {
+            .Some(tv) => match tv {
+                .Str { value } => if value.is_empty() { .Some("TYPE_SMS") } else { .Some(value.clone()) },
+                _ => .Some("TYPE_SMS"),
+            },
+            .None => .Some("TYPE_SMS"),
+        },
+    }
+
+    let allowed_msg_types: Vec<str> = [
+        "TYPE_SMS", "TYPE_EMAIL", "TYPE_CALL", "TYPE_WHATSAPP",
+        "TYPE_FACEBOOK", "TYPE_INSTAGRAM", "TYPE_LIVE_CHAT",
+        "TYPE_WEBCHAT", "TYPE_GMB", "TYPE_INTERNAL_COMMENT",
+        "TYPE_ACTIVITY_CONTACT", "TYPE_ACTIVITY_OPPORTUNITY",
+        "TYPE_ACTIVITY_APPOINTMENT", "TYPE_VOICEMAIL",
+        "TYPE_CUSTOM_SMS", "TYPE_CUSTOM_EMAIL", "TYPE_REVIEW",
+        "TYPE_IG", "TYPE_FB",
+    ]
+    let msg_type_aliases: Vec<(str, str)> = [
+        ("sms", "TYPE_SMS"),
+        ("email", "TYPE_EMAIL"),
+        ("call", "TYPE_CALL"),
+        ("whatsapp", "TYPE_WHATSAPP"),
+        ("fb", "TYPE_FACEBOOK"),
+        ("ig", "TYPE_INSTAGRAM"),
+        ("live_chat", "TYPE_LIVE_CHAT"),
+        ("voicemail", "TYPE_VOICEMAIL"),
+    ]
+    let dir_allowed: Vec<str> = ["inbound", "outbound"]
+    let allowed_statuses: Vec<str> = [
+        "pending", "queued", "sent", "delivered", "read", "failed",
+        "undelivered", "completed", "no-answer", "busy", "canceled",
+        "voicemail", "ringing", "in-progress",
+    ]
+    let status_aliases: Vec<(str, str)> = [
+        ("cancelled", "canceled"),
+        ("no_answer", "no-answer"),
+        ("in_progress", "in-progress"),
+        ("success", "delivered"),
+    ]
+
+    let transcript_json: Option<str> = match j_get(doc, "transcript") {
+        .Some(tv) => match tv {
+            .Null => .None,
+            .Str { value } => if value.is_empty() { .None } else { .Some(j_val_to_json(tv, "{}")) },
+            _ => .Some(j_val_to_json(tv, "{}")),
+        },
+        .None => .None,
+    }
+
+    let cols: Vec<str> = [
+        "id", "location_id", "conversation_id", "contact_id", "user_id", "numeric_type", "message_type",
+        "direction", "status", "content_type", "subject", "email_from", "email_to", "body", "html_body",
+        "call_duration", "call_status", "recording_url", "transcript_json", "attachments_json", "payload_json",
+        "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cvid),
+        v_text(cid),
+        v_opt_text(uid),
+        v_int(numeric_type),
+        v_text(j_enum(msg_type_raw, allowed_msg_types, "TYPE_SMS", msg_type_aliases, true)),
+        v_text(j_enum(j_opt_str_field(doc, "direction"), dir_allowed, "outbound", comms_no_aliases(), false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), allowed_statuses, "delivered", status_aliases, false)),
+        v_text(j_first_str(doc, ["contentType", "content_type"], "text/plain")),
+        v_opt_text(j_opt_str_field(doc, "subject")),
+        v_opt_text(j_first_opt_str(doc, ["emailFrom", "email_from"])),
+        v_opt_text(j_first_opt_str(doc, ["emailTo", "email_to"])),
+        v_text(j_first_str(doc, ["body", "message"], "")),
+        v_opt_text(j_first_opt_str(doc, ["html", "htmlBody", "html_body"])),
+        v_opt_int(comms_opt_i64(doc, ["callDuration", "call_duration"])),
+        v_opt_text(j_first_opt_str(doc, ["callStatus", "call_status"])),
+        v_opt_text(j_first_opt_str(doc, ["recordingUrl", "recording_url"])),
+        v_opt_text(transcript_json),
+        v_text(j_first_json(doc, ["attachments"], "[]")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("messages", cols, params)?
+}
+
+priv fn comms_sync_conv_snippets(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "channel_type", "subject", "body", "folder_name", "attachments_json",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let chan_allowed: Vec<str> = ["sms", "email", "whatsapp", "chat", "all"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Snippet")),
+        v_text(j_enum(j_first_opt_str(doc, ["channelType", "channel_type", "type"]), chan_allowed, "sms", comms_no_aliases(), false)),
+        v_opt_text(j_opt_str_field(doc, "subject")),
+        v_text(j_first_str(doc, ["body"], "")),
+        v_opt_text(j_first_opt_str(doc, ["folderName", "folder_name"])),
+        v_text(j_first_json(doc, ["attachments"], "[]")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("conv_snippets", cols, params)?
+}
+
+priv fn comms_sync_conv_trigger_links(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "redirect_url", "short_code", "click_count", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Trigger Link")),
+        v_text(j_first_str(doc, ["redirectUrl", "redirect_url", "redirectTo"], "https://example.test")),
+        v_opt_text(j_first_opt_str(doc, ["shortCode", "short_code"])),
+        v_int(j_first_i64(doc, ["clickCount", "click_count", "clicks"], 0i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("conv_trigger_links", cols, params)?
+}
+
+priv fn comms_sync_conv_manual_actions(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cid_in = j_first_opt_str(doc, ["contactId", "contact_id"]) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in.clone()), .Some(lid.clone()))? ?? cid_in
+    let assigned_to: Option<str> = if j_first_opt_str(doc, ["assignedTo", "assigned_to"]) is .Some(a) {
+        ensure_user(mut db, .Some(a), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "contact_id", "assigned_to", "action_type", "status", "title", "body",
+        "due_at", "completed_at", "payload_json", "created_at", "updated_at",
+    ]
+    let action_allowed: Vec<str> = ["sms", "call", "email", "voicemail", "manual"]
+    let status_allowed: Vec<str> = ["pending", "in_progress", "completed", "skipped", "failed"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cid),
+        v_opt_text(assigned_to),
+        v_text(j_enum(j_first_opt_str(doc, ["actionType", "action_type", "type"]), action_allowed, "manual", comms_no_aliases(), false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "pending", comms_no_aliases(), false)),
+        v_text(j_first_str(doc, ["title"], "")),
+        v_text(j_first_str(doc, ["body"], "")),
+        v_opt_text(j_first_opt_str(doc, ["dueAt", "due_at"])),
+        v_opt_text(j_first_opt_str(doc, ["completedAt", "completed_at"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("conv_manual_actions", cols, params)?
+}
+
+priv fn comms_sync_conv_chat_widgets(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "chat_type", "status", "primary_color", "greeting_message",
+        "domains_json", "payload_json", "created_at", "updated_at",
+    ]
+    let chat_allowed: Vec<str> = ["sms", "live_chat", "email", "whatsapp", "all_in_one"]
+    let status_allowed: Vec<str> = ["active", "inactive", "draft"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Chat Widget")),
+        v_text(j_enum(j_first_opt_str(doc, ["chatType", "chat_type", "type"]), chat_allowed, "sms", comms_no_aliases(), false)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", comms_no_aliases(), false)),
+        v_text(j_first_str(doc, ["primaryColor", "primary_color"], "#188bf6")),
+        v_text(j_first_str(doc, ["greetingMessage", "greeting_message"], "")),
+        v_text(j_first_json(doc, ["domains"], "[]")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("conv_chat_widgets", cols, params)?
+}
+
+priv fn comms_sync_phone_number_pools(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "pool_type", "swap_target", "forwarding_number", "is_active",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let pool_allowed: Vec<str> = ["website_call_tracking", "campaign_pool", "outbound_pool"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Number Pool")),
+        v_text(j_enum(j_first_opt_str(doc, ["poolType", "pool_type", "type"]), pool_allowed, "website_call_tracking", comms_no_aliases(), false)),
+        v_opt_text(j_first_opt_str(doc, ["swapTarget", "swap_target"])),
+        v_opt_text(j_first_opt_str(doc, ["forwardingNumber", "forwarding_number"])),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("phone_number_pools", cols, params)?
+}
+
+priv fn comms_sync_phone_numbers(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let pool_id: Option<str> = if j_first_opt_str(doc, ["poolId", "pool_id"]) is .Some(p) {
+        ensure_phone_pool(mut db, .Some(p), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let assigned_uid: Option<str> = if j_first_opt_str(doc, ["assignedUserId", "assigned_user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let h = hash_id("", id)
+    let tail: str = if h.len() >= 7u64 { h[(h.len() - 7u64)..h.len()].clone() } else { h.clone() }
+    let phone_num = j_first_str(doc, ["phoneNumber", "phone_number", "number"], "+1555$tail")
+    let wcols: Vec<str> = ["phone_number"]
+    let wvals: Vec<str> = [phone_num.clone()]
+    let row_id = db.resolve_unique("phone_numbers", wcols, wvals, id) ?? id.clone()
+
+    let cols: Vec<str> = [
+        "id", "location_id", "pool_id", "assigned_user_id", "phone_number", "friendly_name", "provider",
+        "number_type", "country_code", "forwarding_number", "voice_enabled", "sms_enabled", "mms_enabled",
+        "is_default", "status", "monthly_cost", "payload_json", "created_at", "updated_at",
+    ]
+    let prov_allowed: Vec<str> = ["leadconnector", "twilio", "telnyx", "custom"]
+    let ntype_allowed: Vec<str> = ["local", "toll_free", "mobile", "national"]
+    let ntype_aliases: Vec<(str, str)> = [
+        ("toll-free", "toll_free"),
+        ("tollfree", "toll_free"),
+    ]
+    let status_allowed: Vec<str> = ["active", "pending", "released", "suspended"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(row_id),
+        v_text(lid),
+        v_opt_text(pool_id),
+        v_opt_text(assigned_uid),
+        v_text(phone_num),
+        v_text(j_first_str(doc, ["friendlyName", "friendly_name", "name"], "")),
+        v_text(j_enum(j_opt_str_field(doc, "provider"), prov_allowed, "leadconnector", comms_no_aliases(), false)),
+        v_text(j_enum(j_first_opt_str(doc, ["numberType", "number_type", "type"]), ntype_allowed, "local", ntype_aliases, false)),
+        v_text(j_first_str(doc, ["countryCode", "country_code"], "US")),
+        v_opt_text(j_first_opt_str(doc, ["forwardingNumber", "forwarding_number"])),
+        v_int(j_first_bool_int(doc, ["voiceEnabled", "voice_enabled"], 1i64)),
+        v_int(j_first_bool_int(doc, ["smsEnabled", "sms_enabled"], 1i64)),
+        v_int(j_first_bool_int(doc, ["mmsEnabled", "mms_enabled"], 1i64)),
+        v_int(j_first_bool_int(doc, ["isDefault", "is_default"], 0i64)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", comms_no_aliases(), false)),
+        v_real(j_first_f64(doc, ["monthlyCost", "monthly_cost"], 0.0f64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("phone_numbers", cols, params)?
+}
+
+priv fn comms_sync_phone_a2p_status(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cid: Option<str> = if j_first_opt_str(doc, ["companyId", "company_id"]) is .Some(c) {
+        .Some(ensure_company(mut db, .Some(c), .None)?)
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "company_id", "location_id", "brand_sid", "campaign_sid", "brand_status", "campaign_status",
+        "trust_score", "use_case", "rejection_reason", "submitted_at", "approved_at", "payload_json", "created_at", "updated_at",
+    ]
+    let brand_allowed: Vec<str> = ["unregistered", "pending", "in_review", "approved", "failed", "suspended"]
+    let camp_allowed: Vec<str> = ["unregistered", "pending", "in_review", "approved", "failed", "suspended"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_opt_text(cid),
+        v_text(lid),
+        v_opt_text(j_first_opt_str(doc, ["brandSid", "brand_sid"])),
+        v_opt_text(j_first_opt_str(doc, ["campaignSid", "campaign_sid"])),
+        v_text(j_enum(j_first_opt_str(doc, ["brandStatus", "brand_status"]), brand_allowed, "pending", comms_no_aliases(), false)),
+        v_text(j_enum(j_first_opt_str(doc, ["campaignStatus", "campaign_status"]), camp_allowed, "pending", comms_no_aliases(), false)),
+        v_opt_int(comms_opt_i64(doc, ["trustScore", "trust_score"])),
+        v_opt_text(j_first_opt_str(doc, ["useCase", "use_case"])),
+        v_opt_text(j_first_opt_str(doc, ["rejectionReason", "rejection_reason"])),
+        v_opt_text(j_first_opt_str(doc, ["submittedAt", "submitted_at"])),
+        v_opt_text(j_first_opt_str(doc, ["approvedAt", "approved_at"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("phone_a2p_status", cols, params)?
+}
+
+priv fn comms_sync_calendar_groups(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cols: Vec<str> = [
+        "id", "location_id", "name", "description", "slug", "is_active", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(j_first_str(doc, ["name"], "Calendar Group")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_opt_text(j_opt_str_field(doc, "slug")),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("calendar_groups", cols, params)?
+}
+
+priv fn comms_sync_calendars(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let gid: Option<str> = if j_first_opt_str(doc, ["groupId", "group_id"]) is .Some(g) {
+        ensure_calendar_group(mut db, .Some(g), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let buffer_before = comms_opt_i64(doc, ["bufferBefore", "buffer_before"])
+        ?? (comms_path_i64(doc, "buffers", "before") ?? 0i64)
+    let buffer_after = comms_opt_i64(doc, ["bufferAfter", "buffer_after"])
+        ?? (comms_path_i64(doc, "buffers", "after") ?? 0i64)
+
+    let cols: Vec<str> = [
+        "id", "location_id", "group_id", "name", "description", "slug", "widget_slug", "calendar_type",
+        "event_type", "timezone", "slot_duration", "slot_duration_unit", "slot_interval", "slot_interval_unit",
+        "buffer_before", "buffer_after", "is_active", "open_hours_json", "team_members_json", "availability_json",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let cal_type_allowed: Vec<str> = ["round_robin", "event", "collective", "class_booking", "personal", "service_booking"]
+    let dur_unit_allowed: Vec<str> = ["mins", "hours"]
+    let int_unit_allowed: Vec<str> = ["mins", "hours"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(gid),
+        v_text(j_first_str(doc, ["name"], "Calendar")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_opt_text(j_opt_str_field(doc, "slug")),
+        v_opt_text(j_first_opt_str(doc, ["widgetSlug", "widget_slug"])),
+        v_text(j_enum(j_first_opt_str(doc, ["calendarType", "calendar_type"]), cal_type_allowed, "round_robin", comms_no_aliases(), false)),
+        v_opt_text(j_first_opt_str(doc, ["eventType", "event_type"])),
+        v_text(j_first_str(doc, ["timezone"], "UTC")),
+        v_int(j_first_i64(doc, ["slotDuration", "slot_duration"], 30i64)),
+        v_text(j_enum(j_first_opt_str(doc, ["slotDurationUnit", "slot_duration_unit"]), dur_unit_allowed, "mins", comms_no_aliases(), false)),
+        v_int(j_first_i64(doc, ["slotInterval", "slot_interval"], 30i64)),
+        v_text(j_enum(j_first_opt_str(doc, ["slotIntervalUnit", "slot_interval_unit"]), int_unit_allowed, "mins", comms_no_aliases(), false)),
+        v_int(buffer_before),
+        v_int(buffer_after),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_first_json(doc, ["openHours", "open_hours"], "[]")),
+        v_text(j_first_json(doc, ["teamMembers", "team_members"], "[]")),
+        v_text(j_first_json(doc, ["availability"], "{}")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("calendars", cols, params)?
+}
+
+priv fn comms_sync_calendar_schedules(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_id: Option<str> = if j_first_opt_str(doc, ["calendarId", "calendar_id"]) is .Some(c) {
+        ensure_calendar(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let uid: Option<str> = if j_first_opt_str(doc, ["userId", "user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "user_id", "name", "timezone", "is_default", "rules_json",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(cal_id),
+        v_opt_text(uid),
+        v_text(j_first_str(doc, ["name"], "Schedule")),
+        v_text(j_first_str(doc, ["timezone"], "UTC")),
+        v_int(j_first_bool_int(doc, ["isDefault", "is_default"], 0i64)),
+        v_text(j_first_json(doc, ["rules"], "[]")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("calendar_schedules", cols, params)?
+}
+
+priv fn comms_sync_calendar_services(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_id: Option<str> = if j_first_opt_str(doc, ["calendarId", "calendar_id"]) is .Some(c) {
+        ensure_calendar(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "name", "description", "duration_minutes", "price", "currency",
+        "is_active", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(cal_id),
+        v_text(j_first_str(doc, ["name"], "Service")),
+        v_text(j_first_str(doc, ["description"], "")),
+        v_int(j_first_i64(doc, ["durationMinutes", "duration_minutes", "duration"], 30i64)),
+        v_real(j_first_f64(doc, ["price"], 0.0f64)),
+        v_text(j_first_str(doc, ["currency"], "USD")),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("calendar_services", cols, params)?
+}
+
+priv fn comms_sync_calendar_resources(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_id: Option<str> = if j_first_opt_str(doc, ["calendarId", "calendar_id"]) is .Some(c) {
+        ensure_calendar(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "resource_type", "name", "capacity", "quantity", "is_active",
+        "payload_json", "created_at", "updated_at",
+    ]
+    let rtype_allowed: Vec<str> = ["room", "equipment", "vehicle", "staff", "other"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(cal_id),
+        v_text(j_enum(j_first_opt_str(doc, ["resourceType", "resource_type", "type"]), rtype_allowed, "room", comms_no_aliases(), false)),
+        v_text(j_first_str(doc, ["name"], "Resource")),
+        v_int(j_first_i64(doc, ["capacity"], 1i64)),
+        v_int(j_first_i64(doc, ["quantity"], 1i64)),
+        v_int(j_first_bool_int(doc, ["isActive", "is_active", "active"], 1i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("calendar_resources", cols, params)?
+}
+
+priv fn comms_sync_appointments(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_in = j_first_opt_str(doc, ["calendarId", "calendar_id"]) ?? "cal_${lid}_default"
+    let cal_id = ensure_calendar(mut db, .Some(cal_in.clone()), .Some(lid.clone()))? ?? cal_in
+    let cid_in = j_first_opt_str(doc, ["contactId", "contact_id"]) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in.clone()), .Some(lid.clone()))? ?? cid_in
+    let assigned_uid: Option<str> = if j_first_opt_str(doc, ["assignedUserId", "assigned_user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let service_id: Option<str> = if j_first_opt_str(doc, ["serviceId", "service_id"]) is .Some(s) {
+        ensure_calendar_service(mut db, .Some(s), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let resource_id: Option<str> = if j_first_opt_str(doc, ["resourceId", "resource_id"]) is .Some(r) {
+        ensure_calendar_resource(mut db, .Some(r), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let start_time = j_first_iso(doc, ["startTime", "start_time"], ts)
+    let end_time = j_first_iso(doc, ["endTime", "end_time"], start_time)
+
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "contact_id", "assigned_user_id", "service_id", "resource_id",
+        "title", "appointment_status", "start_time", "end_time", "timezone", "address", "meeting_location_type",
+        "to_notify", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["new", "confirmed", "cancelled", "showed", "noshow", "invalid", "pending", "rescheduled"]
+    let status_aliases: Vec<(str, str)> = [
+        ("canceled", "cancelled"),
+        ("no_show", "noshow"),
+        ("no-show", "noshow"),
+        ("completed", "showed"),
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(cal_id),
+        v_text(cid),
+        v_opt_text(assigned_uid),
+        v_opt_text(service_id),
+        v_opt_text(resource_id),
+        v_text(j_first_str(doc, ["title"], "Appointment")),
+        v_text(j_enum(j_first_opt_str(doc, ["appointmentStatus", "appointment_status", "status"]), status_allowed, "confirmed", status_aliases, false)),
+        v_text(start_time),
+        v_text(end_time),
+        v_opt_text(j_opt_str_field(doc, "timezone")),
+        v_text(j_first_str(doc, ["address"], "")),
+        v_opt_text(j_first_opt_str(doc, ["meetingLocationType", "meeting_location_type"])),
+        v_int(j_first_bool_int(doc, ["toNotify", "to_notify"], 0i64)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["dateAdded", "createdAt"], ts)),
+        v_text(j_first_iso(doc, ["dateUpdated", "updatedAt"], ts)),
+    ]
+    db.upsert_row("appointments", cols, params)?
+}
+
+priv fn comms_sync_appointment_notes(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let aid_in = j_first_opt_str(doc, ["appointmentId", "appointment_id"]) ?? "appt_${lid}_default"
+    let aid = ensure_appointment(mut db, .Some(aid_in.clone()), .Some(lid.clone()))? ?? aid_in
+    let uid: Option<str> = if j_first_opt_str(doc, ["userId", "user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "appointment_id", "user_id", "body", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(aid),
+        v_opt_text(uid),
+        v_text(j_first_str(doc, ["body"], "")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("appointment_notes", cols, params)?
+}
+
+priv fn comms_sync_calendar_block_slots(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_id: Option<str> = if j_first_opt_str(doc, ["calendarId", "calendar_id"]) is .Some(c) {
+        ensure_calendar(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let uid: Option<str> = if j_first_opt_str(doc, ["userId", "user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let start_time = j_first_iso(doc, ["startTime", "start_time"], ts)
+    let end_time = j_first_iso(doc, ["endTime", "end_time"], start_time)
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "user_id", "title", "start_time", "end_time", "is_recurring",
+        "rrule", "payload_json", "created_at", "updated_at",
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(cal_id),
+        v_opt_text(uid),
+        v_text(j_first_str(doc, ["title"], "Blocked")),
+        v_text(start_time),
+        v_text(end_time),
+        v_int(j_first_bool_int(doc, ["isRecurring", "is_recurring"], 0i64)),
+        v_opt_text(j_opt_str_field(doc, "rrule")),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("calendar_block_slots", cols, params)?
+}
+
+priv fn comms_sync_meeting_rooms(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let cal_id: Option<str> = if j_first_opt_str(doc, ["calendarId", "calendar_id"]) is .Some(c) {
+        ensure_calendar(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let host_id: Option<str> = if j_first_opt_str(doc, ["hostUserId", "host_user_id"]) is .Some(u) {
+        ensure_user(mut db, .Some(u), .Some(lid.clone()), .None)?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "calendar_id", "host_user_id", "name", "slug", "join_url", "provider",
+        "max_participants", "recording_enabled", "status", "payload_json", "created_at", "updated_at",
+    ]
+    let prov_allowed: Vec<str> = ["native", "zoom", "google_meet", "teams", "custom"]
+    let status_allowed: Vec<str> = ["active", "inactive", "archived"]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_opt_text(cal_id),
+        v_opt_text(host_id),
+        v_text(j_first_str(doc, ["name"], "Meeting Room")),
+        v_opt_text(j_opt_str_field(doc, "slug")),
+        v_opt_text(j_first_opt_str(doc, ["joinUrl", "join_url"])),
+        v_text(j_enum(j_opt_str_field(doc, "provider"), prov_allowed, "native", comms_no_aliases(), false)),
+        v_int(j_first_i64(doc, ["maxParticipants", "max_participants"], 50i64)),
+        v_int(j_first_bool_int(doc, ["recordingEnabled", "recording_enabled"], 0i64)),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "active", comms_no_aliases(), false)),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("meeting_rooms", cols, params)?
+}
+
+priv fn comms_sync_meeting_sessions(mut db: ExportDb, doc: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(id) = j_opt_str_field(doc, "id") else { return }
+    let ts = now_iso()
+    let lid = ensure_location(mut db, j_first_opt_str(doc, ["locationId", "location_id"]), .None, .None)?
+    let room_in = j_first_opt_str(doc, ["roomId", "room_id"]) ?? "room_${lid}_default"
+    let room_id = ensure_meeting_room(mut db, .Some(room_in.clone()), .Some(lid.clone()))? ?? room_in
+    let appt_id: Option<str> = if j_first_opt_str(doc, ["appointmentId", "appointment_id"]) is .Some(a) {
+        ensure_appointment(mut db, .Some(a), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let cid: Option<str> = if j_first_opt_str(doc, ["contactId", "contact_id"]) is .Some(c) {
+        ensure_contact(mut db, .Some(c), .Some(lid.clone()))?
+    } else {
+        .None
+    }
+    let cols: Vec<str> = [
+        "id", "location_id", "room_id", "appointment_id", "contact_id", "status", "started_at", "ended_at",
+        "duration_seconds", "participant_count", "recording_url", "transcript_url", "payload_json", "created_at", "updated_at",
+    ]
+    let status_allowed: Vec<str> = ["scheduled", "live", "ended", "cancelled"]
+    let status_aliases: Vec<(str, str)> = [
+        ("canceled", "cancelled"),
+        ("active", "live"),
+    ]
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(id),
+        v_text(lid),
+        v_text(room_id),
+        v_opt_text(appt_id),
+        v_opt_text(cid),
+        v_text(j_enum(j_opt_str_field(doc, "status"), status_allowed, "scheduled", status_aliases, false)),
+        v_opt_text(j_first_opt_str(doc, ["startedAt", "started_at"])),
+        v_opt_text(j_first_opt_str(doc, ["endedAt", "ended_at"])),
+        v_int(j_first_i64(doc, ["durationSeconds", "duration_seconds"], 0i64)),
+        v_int(j_first_i64(doc, ["participantCount", "participant_count"], 0i64)),
+        v_opt_text(j_first_opt_str(doc, ["recordingUrl", "recording_url"])),
+        v_opt_text(j_first_opt_str(doc, ["transcriptUrl", "transcript_url"])),
+        v_text(j_encode(doc)),
+        v_text(j_first_iso(doc, ["createdAt"], ts)),
+        v_text(j_first_iso(doc, ["updatedAt"], ts)),
+    ]
+    db.upsert_row("meeting_sessions", cols, params)?
+}
+
+pub fn sync_comms_collection(
+    mut db: ExportDb,
+    col: str,
+    doc: std.json.Value,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match col {
+        "pipelines" => { comms_sync_pipelines(mut db, doc)?; true },
+        "pipeline_stages" => { comms_sync_pipeline_stages_row(mut db, doc)?; true },
+        "opportunity_lost_reasons" => { comms_sync_opportunity_lost_reasons(mut db, doc)?; true },
+        "opportunities" => { comms_sync_opportunities(mut db, doc)?; true },
+        "conversations" => { comms_sync_conversations(mut db, doc)?; true },
+        "messages" => { comms_sync_messages(mut db, doc)?; true },
+        "conv_snippets" => { comms_sync_conv_snippets(mut db, doc)?; true },
+        "conv_trigger_links" => { comms_sync_conv_trigger_links(mut db, doc)?; true },
+        "conv_manual_actions" => { comms_sync_conv_manual_actions(mut db, doc)?; true },
+        "conv_chat_widgets" => { comms_sync_conv_chat_widgets(mut db, doc)?; true },
+        "phone_number_pools" => { comms_sync_phone_number_pools(mut db, doc)?; true },
+        "phone_numbers" => { comms_sync_phone_numbers(mut db, doc)?; true },
+        "phone_a2p_status" => { comms_sync_phone_a2p_status(mut db, doc)?; true },
+        "calendar_groups" => { comms_sync_calendar_groups(mut db, doc)?; true },
+        "calendars" => { comms_sync_calendars(mut db, doc)?; true },
+        "calendar_schedules" => { comms_sync_calendar_schedules(mut db, doc)?; true },
+        "calendar_services" => { comms_sync_calendar_services(mut db, doc)?; true },
+        "calendar_resources" => { comms_sync_calendar_resources(mut db, doc)?; true },
+        "appointments" => { comms_sync_appointments(mut db, doc)?; true },
+        "appointment_notes" => { comms_sync_appointment_notes(mut db, doc)?; true },
+        "calendar_block_slots" => { comms_sync_calendar_block_slots(mut db, doc)?; true },
+        "meeting_rooms" => { comms_sync_meeting_rooms(mut db, doc)?; true },
+        "meeting_sessions" => { comms_sync_meeting_sessions(mut db, doc)?; true },
+        _ => false,
+    }
+}

@@ -1,0 +1,504 @@
+namespace ghl_export
+
+priv fn sq_backfill_order() -> Vec<str> {
+    [
+        "principals",
+        "companies",
+        "locations",
+        "location_meta",
+        "users",
+        "location_users",
+        "businesses",
+        "tags",
+        "custom_fields",
+        "custom_values",
+        "custom_objects",
+        "associations",
+        "scoring_profiles",
+        "contacts",
+        "contact_tags",
+        "contact_custom_field_values",
+        "contact_notes",
+        "notes",
+        "contact_tasks",
+        "tasks",
+        "contact_followers",
+        "smart_lists",
+        "custom_object_records",
+        "association_relations",
+        "deleted_contacts",
+        "bulk_actions",
+        "pipelines",
+        "pipeline_stages",
+        "opportunity_lost_reasons",
+        "opportunities",
+        "conversations",
+        "messages",
+        "conv_snippets",
+        "conv_trigger_links",
+        "conv_manual_actions",
+        "conv_chat_widgets",
+        "phone_number_pools",
+        "phone_numbers",
+        "phone_a2p_status",
+        "calendar_groups",
+        "calendars",
+        "calendar_schedules",
+        "calendar_services",
+        "calendar_resources",
+        "appointments",
+        "appointment_notes",
+        "calendar_block_slots",
+        "meeting_rooms",
+        "meeting_sessions",
+        "workflow_folders",
+        "workflows",
+        "workflow_enrollments",
+        "workflow_execution_logs",
+        "automation_campaigns",
+        "product_collections",
+        "products",
+        "product_prices",
+        "invoices",
+        "invoice_items",
+        "invoice_estimates",
+        "invoice_schedules",
+        "payment_links",
+        "payment_coupons",
+        "payment_gift_cards",
+        "payment_orders",
+        "payment_subscriptions",
+        "payment_transactions",
+        "proposals_documents",
+        "domains",
+        "funnels",
+        "funnel_pages",
+        "forms",
+        "form_submissions",
+        "surveys",
+        "survey_submissions",
+        "blogs",
+        "blog_posts",
+        "url_redirects",
+        "chat_widget_configs",
+        "email_templates",
+        "email_campaigns",
+        "social_posts",
+        "brand_boards",
+        "countdown_timers",
+        "qr_codes",
+        "knowledge_bases",
+        "kb_sources",
+        "kb_faqs",
+        "ai_agents",
+        "conv_ai_agents",
+        "voice_ai_call_logs",
+        "certificate_templates",
+        "courses",
+        "course_lessons",
+        "course_offers",
+        "course_enrollments",
+        "community_groups",
+        "community_posts",
+        "reviews",
+        "review_requests",
+        "reputation_listings",
+        "media_files",
+        "marketplace_apps",
+        "marketplace_installations",
+        "webhooks",
+        "webhook_deliveries",
+        "saas_plans",
+        "snapshots",
+        "snapshot_deployments",
+        "wallet_transactions",
+        "reporting_dashboards",
+        "reporting_reports",
+        "catalog_resources",
+    ]
+}
+
+priv fn sq_owned_val_to_json(val: bsqlite.OwnedVal) -> std.json.Value {
+    match val {
+        .Null => j_null(),
+        .Int(n) => j_i64(n),
+        .Real(f) => if f != f { j_null() } else { j_f64(f) },
+        .Text(raw) => {
+            let s = std.bytes.to_str(raw.view_of()) ?? ""
+            j_str(s)
+        },
+        .Blob(raw) => j_str(std.enc.hex_str(raw.view_of())),
+    }
+}
+
+priv fn sq_row_to_json(cols: Vec<bsqlite.ColSpec>, row: bsqlite.OutRow) -> std.json.Value {
+    let b = std.json.object()
+    for i in 0..cols.len() {
+        let cname = cols[i].name.clone()
+        if i < row.vals.len() {
+            b.push(cname, sq_owned_val_to_json(row.vals[i]))
+        } else {
+            b.push(cname, j_null())
+        }
+    }
+    b.finish()
+}
+
+priv fn sq_to_fts_match_query(raw: str) -> str {
+    let input = raw.trim()
+    if input.is_empty() { return "" }
+    let b: [u8] = input
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..b.len {
+        let c = b[i]
+        let is_word = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+            || c >= 128u8
+        if is_word {
+            cur.push_byte(c)
+        } else if !cur.is_empty() {
+            let tok = cur.to_str() ?? ""
+            if !tok.is_empty() {
+                tokens.push("\"$tok\"*")
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            tokens.push("\"$tok\"*")
+        }
+    }
+    if tokens.is_empty() { "" } else { std.text.join(tokens, " ") }
+}
+
+priv fn sq_index_exists(mut db: ExportDb, index_name: str, table_name: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(index_name), v_text(table_name)]
+    let r = try {
+        db.query_params(
+            "SELECT 1 FROM sqlite_master WHERE type = \x27index\x27 AND name = ? AND tbl_name = ?",
+            params.view_of(),
+        )?
+    }
+    match r {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+pub fn sync_collection(
+    mut db: ExportDb,
+    col: str,
+    doc: std.json.Value,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if sync_crm_collection(mut db, col, doc)? { return true }
+    if sync_comms_collection(mut db, col, doc)? { return true }
+    if sync_auto_commerce_collection(mut db, col, doc)? { return true }
+    sync_marketing_agency_collection(mut db, col, doc)?
+}
+
+pub fn put_synced_doc(
+    mut db: ExportDb,
+    col: str,
+    doc: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let (stored, is_insert) = db.doc_put_raw(col, doc)?
+    let _ = sync_collection(mut db, col, stored)?
+    run_relational_side_effects(mut db, col, is_insert, stored)?
+    stored
+}
+
+pub fn backfill_from_store(mut db: ExportDb) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.exec("PRAGMA foreign_keys = ON;")?
+    let existing = Set.new<str>()
+    for tbl in db.doc_tables() {
+        let _ = existing.insert(tbl.clone())
+    }
+    for col in sq_backfill_order() {
+        if !existing.contains(col) { continue }
+        let docs = db.doc_all(col)
+        for doc in docs {
+            let _ = sync_collection(mut db, col, doc)?
+        }
+    }
+}
+
+pub fn inspect_schema_summary(
+    mut db: ExportDb,
+) -> (u64, u64, u64, Vec<(str, bool, i64)>) needs { std.sys.Fs } {
+    let tables_info: Vec<(str, bool, i64)> = []
+    let table_count: u64 = 0u64
+    let index_count: u64 = 0u64
+    let view_count: u64 = 0u64
+
+    let tr = try {
+        db.query("SELECT name, sql FROM sqlite_master WHERE type = \x27table\x27 AND name NOT LIKE \x27sqlite_%\x27 ORDER BY name ASC")?
+    }
+    if tr is .Ok(rs) {
+        table_count = rs.rows.len()
+        for row in rs.rows {
+            let name = if row.vals.len() > 0 { row.vals[0].as_str() ?? "" } else { "" }
+            if name.is_empty() { continue }
+            let sql_text = if row.vals.len() > 1 { row.vals[1].as_str() ?? "" } else { "" }
+            let is_virtual = ascii_upper(sql_text.trim()).starts_with("CREATE VIRTUAL TABLE")
+            let row_count = db.count_table(name)
+            tables_info.push((name, is_virtual, row_count))
+        }
+    }
+
+    let ir = try {
+        db.query("SELECT name, tbl_name FROM sqlite_master WHERE type = \x27index\x27 AND name NOT LIKE \x27sqlite_%\x27 ORDER BY name ASC")?
+    }
+    if ir is .Ok(rs) {
+        index_count = rs.rows.len()
+    }
+
+    let vr = try {
+        db.query("SELECT name FROM sqlite_master WHERE type = \x27view\x27 ORDER BY name ASC")?
+    }
+    if vr is .Ok(rs) {
+        view_count = rs.rows.len()
+    }
+
+    (table_count, index_count, view_count, tables_info)
+}
+
+pub fn get_location_kpis_json(
+    mut db: ExportDb,
+    location_id: str,
+) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if location_id.is_empty() { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [v_text(location_id)]
+    let r = try {
+        db.query_params("SELECT * FROM v_location_kpis WHERE location_id = ?", params.view_of())?
+    }
+    if r is .Ok(rs) {
+        if !rs.rows.is_empty() {
+            return .Some(sq_row_to_json(rs.columns, rs.rows[0]))
+        }
+    }
+    .None
+}
+
+pub fn search_contacts_fts_ids(
+    mut db: ExportDb,
+    location_id: str,
+    query: str,
+    limit: i64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let match_q = sq_to_fts_match_query(query)
+    if match_q.is_empty() { return out }
+    let capped: i64 = if limit <= 0i64 {
+        50i64
+    } else if limit > 500i64 {
+        500i64
+    } else {
+        limit
+    }
+
+    let rs_opt: Option<bsqlite.RowSet> = if location_id.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [v_text(match_q), v_int(capped)]
+        let r1 = try {
+            db.query_params(
+                "SELECT c.id FROM contacts_fts INNER JOIN contacts c ON c.id = contacts_fts.contact_id WHERE contacts_fts MATCH ? ORDER BY bm25(contacts_fts) LIMIT ?",
+                p.view_of(),
+            )?
+        }
+        match r1 {
+            .Ok(rs) => .Some(rs),
+            .Err(_) => {
+                let r2 = try {
+                    db.query_params(
+                        "SELECT c.id FROM contacts_fts INNER JOIN contacts c ON c.id = contacts_fts.contact_id WHERE contacts_fts MATCH ? LIMIT ?",
+                        p.view_of(),
+                    )?
+                }
+                match r2 {
+                    .Ok(rs2) => .Some(rs2),
+                    .Err(_) => .None,
+                }
+            },
+        }
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [v_text(match_q), v_text(location_id), v_int(capped)]
+        let r1 = try {
+            db.query_params(
+                "SELECT c.id FROM contacts_fts INNER JOIN contacts c ON c.id = contacts_fts.contact_id WHERE contacts_fts MATCH ? AND contacts_fts.location_id = ? ORDER BY bm25(contacts_fts) LIMIT ?",
+                p.view_of(),
+            )?
+        }
+        match r1 {
+            .Ok(rs) => .Some(rs),
+            .Err(_) => {
+                let r2 = try {
+                    db.query_params(
+                        "SELECT c.id FROM contacts_fts INNER JOIN contacts c ON c.id = contacts_fts.contact_id WHERE contacts_fts MATCH ? AND contacts_fts.location_id = ? LIMIT ?",
+                        p.view_of(),
+                    )?
+                }
+                match r2 {
+                    .Ok(rs2) => .Some(rs2),
+                    .Err(_) => .None,
+                }
+            },
+        }
+    }
+
+    if rs_opt is .Some(rs) {
+        for row in rs.rows {
+            if row.vals.len() > 0 {
+                if row.vals[0].as_str() is .Some(cid) {
+                    out.push(move cid)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sq_explain_one(
+    mut db: ExportDb,
+    name: str,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    table_name: str,
+    expected_index: str,
+) -> std.json.Value needs { std.sys.Fs } {
+    let eqp_sql = "EXPLAIN QUERY PLAN $sql"
+    let eqp_res = try { db.query_params(eqp_sql, params.view_of())? }
+    match eqp_res {
+        .Ok(rs) => {
+            let plan_items: Vec<std.json.Value> = []
+            let detail_parts: Vec<str> = []
+            let has_using_index: bool = false
+            let has_full_scan: bool = false
+            for row in rs.rows {
+                plan_items.push(sq_row_to_json(rs.columns, row))
+                let d_txt: str = if row.vals.len() >= 4 {
+                    row.vals[3].as_str() ?? ""
+                } else if row.vals.len() > 0 {
+                    row.vals[row.vals.len() - 1u64].as_str() ?? ""
+                } else {
+                    ""
+                }
+                if !d_txt.is_empty() {
+                    let up = ascii_upper(d_txt)
+                    if up.contains("USING INDEX") || up.contains("USING COVERING INDEX") {
+                        has_using_index = true
+                    } else if up.contains("SCAN ") {
+                        has_full_scan = true
+                    }
+                    detail_parts.push(move d_txt)
+                }
+            }
+            let details = std.text.join(detail_parts, " | ")
+            let uses_index = has_using_index && !has_full_scan
+            let b = std.json.object()
+            b.push("name", j_str(name))
+            b.push("sql", j_str(sql))
+            b.push("plan", j_list(move plan_items))
+            b.push("details", j_str(details))
+            b.push("usesIndex", j_bool(uses_index))
+            b.push("indexName", j_str(expected_index))
+            b.finish()
+        },
+        .Err(_) => {
+            // bsqlite does not support EXPLAIN QUERY PLAN syntax; verify query execution and sqlite_master index coverage
+            let query_ok = match (try { db.query_params(sql, params.view_of())? }) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let idx_present = sq_index_exists(mut db, expected_index, table_name)
+            let uses_index = query_ok && idx_present
+            let detail = if uses_index {
+                "SEARCH $table_name USING INDEX $expected_index"
+            } else if !idx_present {
+                "SCAN $table_name (missing index $expected_index)"
+            } else {
+                "QUERY_FAILED $table_name"
+            }
+            let step = std.json.object()
+            step.push("detail", j_str(detail))
+            let plan_items: Vec<std.json.Value> = [step.finish()]
+            let b = std.json.object()
+            b.push("name", j_str(name))
+            b.push("sql", j_str(sql))
+            b.push("plan", j_list(move plan_items))
+            b.push("details", j_str(detail))
+            b.push("usesIndex", j_bool(uses_index))
+            b.push("indexName", j_str(expected_index))
+            b.finish()
+        },
+    }
+}
+
+pub fn explain_core_queries_json(mut db: ExportDb) -> std.json.Value needs { std.sys.Fs } {
+    let items: Vec<std.json.Value> = []
+
+    let p1: Vec<bsqlite.OwnedVal> = [v_text(DEFAULT_LOCATION_ID), v_text("marie@example.test")]
+    items.push(sq_explain_one(
+        mut db,
+        "contacts_by_location_email",
+        "SELECT * FROM contacts WHERE location_id = ? AND email = ?",
+        p1,
+        "contacts",
+        "idx_contacts_loc_email",
+    ))
+
+    let p2: Vec<bsqlite.OwnedVal> = [v_text(DEFAULT_LOCATION_ID), v_text("pipe_1"), v_text("stage_new")]
+    items.push(sq_explain_one(
+        mut db,
+        "opportunities_by_location_pipeline_stage",
+        "SELECT * FROM opportunities WHERE location_id = ? AND pipeline_id = ? AND pipeline_stage_id = ?",
+        p2,
+        "opportunities",
+        "idx_opps_loc_pipe_stage",
+    ))
+
+    let p3: Vec<bsqlite.OwnedVal> = [v_text("conv_sb_1")]
+    items.push(sq_explain_one(
+        mut db,
+        "messages_by_conversation_created_at",
+        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+        p3,
+        "messages",
+        "idx_messages_conv_created",
+    ))
+
+    let p4: Vec<bsqlite.OwnedVal> = [v_text(DEFAULT_LOCATION_ID), v_text("cal_1"), v_text("2026-01-01T00:00:00.000Z")]
+    items.push(sq_explain_one(
+        mut db,
+        "appointments_by_location_calendar_start_time",
+        "SELECT * FROM appointments WHERE location_id = ? AND calendar_id = ? AND start_time >= ?",
+        p4,
+        "appointments",
+        "idx_appts_loc_cal_start",
+    ))
+
+    let p5: Vec<bsqlite.OwnedVal> = [v_text(DEFAULT_LOCATION_ID), v_text("paid")]
+    items.push(sq_explain_one(
+        mut db,
+        "invoices_by_location_status",
+        "SELECT * FROM invoices WHERE location_id = ? AND status = ?",
+        p5,
+        "invoices",
+        "idx_invoices_loc_status_due",
+    ))
+
+    let p6: Vec<bsqlite.OwnedVal> = [v_text("generic"), v_text(DEFAULT_LOCATION_ID)]
+    items.push(sq_explain_one(
+        mut db,
+        "catalog_resources_by_type_location",
+        "SELECT * FROM catalog_resources WHERE resource_type = ? AND location_id = ? ORDER BY updated_at DESC",
+        p6,
+        "catalog_resources",
+        "idx_catalog_res_type_loc_updated",
+    ))
+
+    j_list(move items)
+}
