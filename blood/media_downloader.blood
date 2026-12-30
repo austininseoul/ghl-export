@@ -1,0 +1,311 @@
+namespace ghl_export
+
+pub const DEFAULT_MEDIA_MAX_FILE_BYTES: u64 = 104_857_600u64
+
+pub fn content_type_to_ext(mime: str) -> Option<str> {
+    match mime {
+        "image/jpeg" => .Some("jpg"),
+        "image/jpg" => .Some("jpg"),
+        "image/png" => .Some("png"),
+        "image/webp" => .Some("webp"),
+        "image/gif" => .Some("gif"),
+        "image/svg+xml" => .Some("svg"),
+        "image/x-icon" => .Some("ico"),
+        "image/vnd.microsoft.icon" => .Some("ico"),
+        "image/bmp" => .Some("bmp"),
+        "image/tiff" => .Some("tiff"),
+        "image/avif" => .Some("avif"),
+        "image/heic" => .Some("heic"),
+        "image/heif" => .Some("heif"),
+        "audio/mpeg" => .Some("mp3"),
+        "audio/mp3" => .Some("mp3"),
+        "audio/mp4" => .Some("m4a"),
+        "audio/x-m4a" => .Some("m4a"),
+        "audio/wav" => .Some("wav"),
+        "audio/x-wav" => .Some("wav"),
+        "audio/wave" => .Some("wav"),
+        "audio/ogg" => .Some("ogg"),
+        "audio/opus" => .Some("opus"),
+        "audio/webm" => .Some("webm"),
+        "audio/flac" => .Some("flac"),
+        "audio/aac" => .Some("aac"),
+        "video/mp4" => .Some("mp4"),
+        "video/webm" => .Some("webm"),
+        "video/quicktime" => .Some("mov"),
+        "video/x-msvideo" => .Some("avi"),
+        "video/mpeg" => .Some("mpeg"),
+        "video/3gpp" => .Some("3gp"),
+        "application/pdf" => .Some("pdf"),
+        "application/json" => .Some("json"),
+        "text/plain" => .Some("txt"),
+        "text/csv" => .Some("csv"),
+        "text/html" => .Some("html"),
+        "text/css" => .Some("css"),
+        "text/javascript" => .Some("js"),
+        "application/javascript" => .Some("js"),
+        "application/xml" => .Some("xml"),
+        "text/xml" => .Some("xml"),
+        "application/zip" => .Some("zip"),
+        "application/gzip" => .Some("gz"),
+        "application/rtf" => .Some("rtf"),
+        "application/msword" => .Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => .Some("docx"),
+        "application/vnd.ms-excel" => .Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => .Some("xlsx"),
+        "application/vnd.ms-powerpoint" => .Some("ppt"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => .Some("pptx"),
+        "font/woff" => .Some("woff"),
+        "font/woff2" => .Some("woff2"),
+        "font/ttf" => .Some("ttf"),
+        "font/otf" => .Some("otf"),
+        _ => .None,
+    }
+}
+
+priv fn sanitize_ext(raw: str) -> str {
+    let lower = ascii_lower(raw.trim())
+    let b: [u8] = lower
+    let start: u64 = 0u64
+    while start < b.len && b[start] == 46u8 {
+        start += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in start..b.len {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if ok {
+            out.push_byte(c)
+        }
+    }
+    let cleaned = out.to_str() ?? ""
+    if cleaned.len() >= 1u64 && cleaned.len() <= 8u64 {
+        cleaned
+    } else {
+        ""
+    }
+}
+
+priv fn extract_path_ext(pathname: str) -> str {
+    let b: [u8] = pathname
+    let last_slash: i64 = -1i64
+    let last_dot: i64 = -1i64
+    for i in 0..b.len {
+        if b[i] == 47u8 {
+            last_slash = i.to_i64()
+        } else if b[i] == 46u8 {
+            last_dot = i.to_i64()
+        }
+    }
+    if last_dot > last_slash + 1i64 {
+        let start = (last_dot + 1i64).to_u64()
+        if start < b.len {
+            return pathname[start..b.len].clone()
+        }
+    }
+    ""
+}
+
+pub fn resolve_media_extension(content_type: str, url: str) -> str {
+    let ct_base: str = if (try content_type.find(";")) is .Ok(semi) {
+        content_type[0..semi].clone()
+    } else {
+        content_type.clone()
+    }
+    let mime = ascii_lower(ct_base.trim())
+    if !mime.is_empty() {
+        if content_type_to_ext(mime) is .Some(ext) {
+            return ext
+        }
+    }
+    let pathname = extract_pathname(url)
+    let from_url = sanitize_ext(extract_path_ext(pathname))
+    if !from_url.is_empty() {
+        return from_url
+    }
+    if mime.is_empty() || mime == "application/octet-stream" {
+        return "bin"
+    }
+    if (try mime.find("/")) is .Ok(sl) {
+        let sub_raw: str = mime[(sl + 1u64)..mime.len()].clone()
+        let sub: str = if (try sub_raw.find("+")) is .Ok(pl) {
+            sub_raw[0..pl].clone()
+        } else {
+            sub_raw
+        }
+        let cleaned = sanitize_ext(sub)
+        if !cleaned.is_empty() {
+            return cleaned
+        }
+    }
+    "bin"
+}
+
+priv fn log_media_err(quiet: bool, msg: str) {
+    let _ = quiet
+    let _ = msg
+}
+
+pub fn download_queued_media(
+    mut client: ReadOnlyClient,
+    queue: Vec<MediaJob>,
+    out_dir: str,
+    concurrency: u64,
+    quiet: bool,
+) -> MediaDownloadResult
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random }
+{
+    let _ = concurrency
+    let url_to_local = Map.new<str, str>()
+    let items: Vec<MediaDownloadItem> = []
+    if out_dir.trim().is_empty() {
+        return MediaDownloadResult {
+            downloaded: 0u64,
+            deduped: 0u64,
+            failed: 0u64,
+            total_bytes: 0u64,
+            url_to_local,
+            items,
+        }
+    }
+
+    let media_root = std.path.join(out_dir, "media")
+    let _ = try { std.sys.Fs.make_dir_all(media_root)? }
+
+    let seen_urls = Set.new<str>()
+    let jobs: Vec<MediaJob> = []
+    let deduped: u64 = 0u64
+
+    for raw_item in queue {
+        let u = raw_item.url.trim().clone()
+        if u.is_empty() || !is_http_url(u) { continue }
+        if seen_urls.contains(u) {
+            deduped += 1u64
+            continue
+        }
+        let _ = seen_urls.insert(u.clone())
+        let eff_kind = if raw_item.kind.trim().is_empty() { "media" } else { raw_item.kind.clone() }
+        jobs.push(MediaJob {
+            url: u,
+            kind: eff_kind,
+            collection: raw_item.collection.clone(),
+            record_id: raw_item.record_id.clone(),
+            field: raw_item.field.clone(),
+            filename: raw_item.filename.clone(),
+        })
+    }
+
+    let index_obj = std.json.object()
+    let seen_hashes = Set.new<str>()
+    let downloaded: u64 = 0u64
+    let failed: u64 = 0u64
+    let total_bytes: u64 = 0u64
+
+    for job in jobs {
+        let dl_opt: Option<HttpResponse> = try {
+            .Some(client.download_binary(job.url)?)
+        } catch {
+            ReadOnlyViolation { method, url, reason } => {
+                let v = ReadOnlyViolation { method, url, reason }
+                failed += 1u64
+                log_media_err(quiet, "Media download blocked for ${job.url}: ${v.message()}")
+                .None
+            },
+            ClientReqError { message, .. } => {
+                failed += 1u64
+                log_media_err(quiet, "Media download failed for ${job.url}: $message")
+                .None
+            },
+        }
+        match dl_opt {
+            .None => (),
+            .Some(res) => {
+                if !res.ok {
+                    failed += 1u64
+                    log_media_err(quiet, "Media download HTTP ${res.status} for ${job.url}")
+                    continue
+                }
+                let byte_len = res.body.len()
+                if byte_len > DEFAULT_MEDIA_MAX_FILE_BYTES {
+                    failed += 1u64
+                    log_media_err(quiet, "Skipping oversized media ($byte_len > $DEFAULT_MEDIA_MAX_FILE_BYTES bytes): ${job.url}")
+                    continue
+                }
+                let sha = sha256_hex(res.body.view_of())
+                let prefix: str = sha[0..2].clone()
+                let ext = resolve_media_extension(res.content_type, job.url)
+                let shard_dir = std.path.join(media_root, prefix)
+                let _ = try { std.sys.Fs.make_dir_all(shard_dir)? }
+                let file_name = "$sha.$ext"
+                let abs_path = std.path.join(shard_dir, file_name)
+                let local_path = "media/$prefix/$file_name"
+
+                let exists_opt: Option<bool> = try std.sys.Fs.exists(abs_path)
+                let exists = exists_opt ?? false
+                if exists {
+                    if !seen_hashes.contains(sha) {
+                        let _ = seen_hashes.insert(sha.clone())
+                    } else {
+                        deduped += 1u64
+                    }
+                } else {
+                    let wr = try { std.sys.Fs.write_atomic(abs_path, res.body.view_of())? }
+                    if wr is .Err(_) {
+                        failed += 1u64
+                        log_media_err(quiet, "Media atomic write failed for ${job.url}")
+                        continue
+                    }
+                    let _ = seen_hashes.insert(sha.clone())
+                }
+
+                let eff_ct = if res.content_type.trim().is_empty() {
+                    "application/octet-stream"
+                } else {
+                    res.content_type.trim().clone()
+                }
+
+                let entry = std.json.object()
+                entry.push("localPath", j_str(local_path))
+                entry.push("sha256", j_str(sha))
+                entry.push("bytes", j_u64(byte_len))
+                entry.push("contentType", j_str(eff_ct))
+                entry.push("kind", j_str(job.kind))
+                match job.collection {
+                    .Some(col) => entry.push("collection", j_str(col)),
+                    .None => entry.push("collection", j_null()),
+                }
+                match job.record_id {
+                    .Some(rid) => entry.push("recordId", j_str(rid)),
+                    .None => entry.push("recordId", j_null()),
+                }
+                index_obj.push(job.url.clone(), entry.finish())
+
+                url_to_local.insert(job.url.clone(), local_path.clone())
+                items.push(MediaDownloadItem {
+                    url: job.url.clone(),
+                    local_path,
+                    sha256: sha,
+                    bytes: byte_len,
+                    content_type: eff_ct,
+                    kind: job.kind.clone(),
+                    collection: job.collection.clone(),
+                    record_id: job.record_id.clone(),
+                })
+                downloaded += 1u64
+                total_bytes += byte_len
+            },
+        }
+    }
+
+    let index_path = std.path.join(media_root, "index.json")
+    let index_text = "${j_encode_pretty(index_obj.finish())}\n"
+    let _ = try { std.sys.Fs.write_atomic(index_path, index_text)? }
+
+    MediaDownloadResult {
+        downloaded,
+        deduped,
+        failed,
+        total_bytes,
+        url_to_local,
+        items,
+    }
+}

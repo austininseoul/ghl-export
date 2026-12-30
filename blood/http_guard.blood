@@ -1,0 +1,563 @@
+namespace ghl_export
+
+priv const MAX_BACKOFF_MS: u64 = 10_000u64
+priv const BASE_BACKOFF_MS: u64 = 500u64
+priv const BINARY_MAX_RESPONSE_BYTES: u64 = 110_100_480u64
+
+pub struct ReadOnlyClient {
+    pub base_url: str,
+    pub auth: AuthKeeper,
+    pub concurrency: u64,
+    pub audit_log_path: Option<str>,
+    pub max_retries: u64,
+    pub timeout_ms: u64,
+    pub throttle_until_ms: i64,
+    pub stats: AuditStats,
+    pub audit_dir_ensured: bool = false,
+}
+
+pub fn ReadOnlyClient.create(
+    base_url: str,
+    auth: AuthKeeper,
+    concurrency: u64,
+    audit_log_path: Option<str>,
+) -> ReadOnlyClient {
+    let eff_base = if base_url.trim().is_empty() { DEFAULT_BASE_URL } else { base_url.trim().clone() }
+    let eff_conc = if concurrency == 0u64 { 12u64 } else { concurrency }
+    ReadOnlyClient {
+        base_url: eff_base,
+        auth: auth.clone(),
+        concurrency: eff_conc,
+        audit_log_path: audit_log_path.clone(),
+        max_retries: 4u64,
+        timeout_ms: 20_000u64,
+        throttle_until_ms: 0i64,
+        stats: AuditStats {},
+        audit_dir_ensured: false,
+    }
+}
+
+pub fn ReadOnlyClient.get_stats(c: ReadOnlyClient) -> AuditStats {
+    AuditStats {
+        total_requests: c.stats.total_requests,
+        ok_requests: c.stats.ok_requests,
+        forbidden_count: c.stats.forbidden_count,
+        not_found_count: c.stats.not_found_count,
+        error_count: c.stats.error_count,
+        blocked_count: c.stats.blocked_count,
+        mutating_requests: c.stats.mutating_requests,
+        retries: c.stats.retries,
+        bytes_received: c.stats.bytes_received,
+    }
+}
+
+priv fn is_sensitive_header_name(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "token-id" || low == "authorization" || low == "cookie" || low == "set-cookie"
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_bearer_token_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+        || b == 43u8
+        || b == 47u8
+        || b == 61u8
+        || b == 45u8
+}
+
+priv fn ci_match_at(bs: [u8], pos: u64, needle_lower: [u8]) -> bool {
+    if pos + needle_lower.len > bs.len { return false }
+    for i in 0..needle_lower.len {
+        let c = bs[pos + i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != needle_lower[i] { return false }
+    }
+    true
+}
+
+priv fn redact_bearer_tokens(text: str) -> str {
+    let bs: [u8] = text
+    let needle: [u8] = "bearer"
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if ci_match_at(bs, i, needle) {
+            let ws_start = i + 6u64
+            let j = ws_start
+            while j < bs.len && is_ascii_ws(bs[j]) {
+                j += 1u64
+            }
+            if j > ws_start && j < bs.len && is_bearer_token_byte(bs[j]) {
+                for k in i..j {
+                    out.push_byte(bs[k])
+                }
+                let red: [u8] = "[REDACTED]"
+                for k in 0..red.len {
+                    out.push_byte(red[k])
+                }
+                while j < bs.len && is_bearer_token_byte(bs[j]) {
+                    j += 1u64
+                }
+                i = j
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn match_sensitive_key_len(bs: [u8], pos: u64) -> u64 {
+    let k1: [u8] = "authorization"
+    if ci_match_at(bs, pos, k1) { return 13u64 }
+    let k2: [u8] = "token-id"
+    if ci_match_at(bs, pos, k2) { return 8u64 }
+    let k3: [u8] = "cookie"
+    if ci_match_at(bs, pos, k3) { return 6u64 }
+    0u64
+}
+
+priv fn redact_sensitive_kv(text: str) -> str {
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let klen = match_sensitive_key_len(bs, i)
+        if klen > 0u64 {
+            let j = i + klen
+            while j < bs.len && is_ascii_ws(bs[j]) {
+                j += 1u64
+            }
+            if j < bs.len && (bs[j] == 58u8 || bs[j] == 61u8) {
+                j += 1u64
+                while j < bs.len && is_ascii_ws(bs[j]) {
+                    j += 1u64
+                }
+                let val_start = j
+                while j < bs.len && !is_ascii_ws(bs[j]) && bs[j] != 44u8 && bs[j] != 59u8 {
+                    j += 1u64
+                }
+                if j > val_start {
+                    for k in i..val_start {
+                        out.push_byte(bs[k])
+                    }
+                    let red: [u8] = "[REDACTED]"
+                    for k in 0..red.len {
+                        out.push_byte(red[k])
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn redact_error_text(text: str) -> str {
+    redact_sensitive_kv(redact_bearer_tokens(text))
+}
+
+pub fn build_url(base_url: str, path_or_url: str) -> str {
+    let raw = path_or_url.trim()
+    if is_http_url(raw) {
+        return raw.clone()
+    }
+    let base_raw = if base_url.trim().is_empty() { DEFAULT_BASE_URL } else { base_url.trim().clone() }
+    let base = base_raw.clone()
+    while base.ends_with("/") && base.len() > 0u64 {
+        base = base[0..(base.len() - 1u64)].clone()
+    }
+    let rel: str = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        "/$raw"
+    }
+    "$base$rel"
+}
+
+pub fn should_attach_auth_for_url(target_url: str, base_url: str) -> bool {
+    let t_res = try { std.url.parse(target_url)? }
+    let .Ok(t) = t_res else { return false }
+    let b_res = try { std.url.parse(base_url)? }
+    let .Ok(b) = b_res else { return false }
+    let target_host = ascii_lower(t.host)
+    let base_host = ascii_lower(b.host)
+    if target_host == base_host { return true }
+    if target_host == "leadconnectorhq.com" || target_host.ends_with(".leadconnectorhq.com") {
+        return true
+    }
+    if target_host == "gohighlevel.com" || target_host.ends_with(".gohighlevel.com") {
+        return true
+    }
+    false
+}
+
+priv fn parse_retry_after_ms(header_val: str) -> Option<u64> needs { std.sys.Clock } {
+    let trimmed = header_val.trim()
+    if trimmed.is_empty() { return .None }
+    if (try std.num.parse_f64(trimmed)) is .Ok(secs) {
+        if secs >= 0.0f64 && secs == secs && secs < 1.0e12f64 {
+            return .Some((secs * 1000.0f64 + 0.5f64).to_u64())
+        }
+    }
+    let now = std.sys.Clock.wall()
+    if http.parse_date_at(trimmed, now) is .Some(target) {
+        if target.ns <= now.ns {
+            return .Some(0u64)
+        }
+        return .Some(((target.ns - now.ns) / 1_000_000i64).to_u64())
+    }
+    .None
+}
+
+priv fn calc_backoff_ms(attempt: u64) -> u64 {
+    let mult: u64 = 1u64
+    let steps = std.num.min<u64>(attempt, 10u64)
+    for _ in 0..steps {
+        mult *= 2u64
+    }
+    std.num.min<u64>(MAX_BACKOFF_MS, BASE_BACKOFF_MS * mult)
+}
+
+priv fn calc_duration_ms(start_ms: i64) -> u64 needs { std.sys.Clock } {
+    let diff = now_ms() - start_ms
+    if diff > 0i64 { diff.to_u64() } else { 0u64 }
+}
+
+priv fn sanitize_audit_entry(entry: std.json.Value) -> std.json.Value {
+    if j_get(entry, "headers") is .Some(hdrs) {
+        if j_is_obj(hdrs) {
+            let cleaned = std.json.object()
+            for pair in j_obj_entries(hdrs) {
+                if !is_sensitive_header_name(pair.0) {
+                    cleaned.push(pair.0, pair.1)
+                }
+            }
+            return j_obj_set(entry, "headers", cleaned.finish())
+        }
+    }
+    entry.clone()
+}
+
+priv fn write_audit(mut c: ReadOnlyClient, entry: std.json.Value) needs { std.sys.Fs } {
+    let .Some(log_path) = c.audit_log_path else { return }
+    if log_path.is_empty() { return }
+    let _ = try {
+        if !c.audit_dir_ensured {
+            if (try std.path.parent(log_path)) is .Ok(parent) {
+                if !parent.is_empty() {
+                    let _ = try { std.sys.Fs.make_dir_all(parent)? }
+                }
+            }
+            c.audit_dir_ensured = true
+        }
+        let safe = sanitize_audit_entry(entry)
+        let line = "${j_encode(safe)}\n"
+        let fd = std.sys.Fs.open(log_path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    }
+}
+
+priv fn to_pkg_http_method(m: HttpMethod) -> Option<http.Method> {
+    match m {
+        .Get => .Some(http.Method.Get),
+        .Head => .Some(http.Method.Head),
+        .Post => .Some(http.Method.Post),
+        _ => .None,
+    }
+}
+
+pub fn ReadOnlyClient.request(
+    mut c: ReadOnlyClient,
+    method: str,
+    path_or_url: str,
+    body: Option<std.json.Value>,
+    binary: bool,
+    skip_auth: bool,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ReadOnlyViolation, ClientReqError }
+{
+    let full_url = build_url(c.base_url, path_or_url)
+    let safe_req: SafeRequest = try {
+        validate_read_only(method, full_url)?
+    } catch {
+        v => {
+            c.stats.blocked_count += 1u64
+            let ab = std.json.object()
+            ab.push("ts", j_str(now_iso()))
+            ab.push("method", j_str(v.method))
+            ab.push("url", j_str(v.url))
+            ab.push("status", j_u64(0u64))
+            ab.push("blocked", j_bool(true))
+            ab.push("reason", j_str(v.reason))
+            write_audit(mut c, ab.finish())
+            fail v
+        },
+    }
+
+    let .Some(pkg_method) = to_pkg_http_method(safe_req.method) else {
+        let v = ReadOnlyViolation {
+            method: safe_req.method_str.clone(),
+            url: safe_req.url.clone(),
+            reason: "mutating_method_blocked:${safe_req.method_str}",
+        }
+        c.stats.blocked_count += 1u64
+        fail v
+    }
+
+    let has_body = (body is .Some(_)) && !(safe_req.method is .Get) && !(safe_req.method is .Head)
+    let encoded_body: str = if has_body {
+        match body {
+            .Some(bv) => j_encode(bv),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+
+    let attempt: u64 = 0u64
+    let did_refresh: bool = false
+
+    loop {
+        let wait_throttle: i64 = c.throttle_until_ms - now_ms()
+        if wait_throttle > 0i64 {
+            std.time.sleep(std.time.millis(wait_throttle))
+        }
+
+        let req = http.ClientRequest.new(pkg_method, safe_req.url)
+        let timeout = http.ClientTimeout {
+            connect_ms: c.timeout_ms,
+            headers_ms: c.timeout_ms,
+            total_ms: c.timeout_ms,
+            idle_ms: c.timeout_ms,
+        }
+        req = req.with_timeout(timeout)
+        if binary {
+            req = req.with_max_response_bytes(BINARY_MAX_RESPONSE_BYTES)
+        }
+
+        if !skip_auth {
+            let auth_hdrs = c.auth.get_headers()
+            for pair in auth_hdrs {
+                let hdr_r = try { req.with_header(pair.0, pair.1)? }
+                match hdr_r {
+                    .Ok(updated) => { req = updated },
+                    .Err(_) => {
+                        fail ClientReqError {
+                            message: "Invalid auth header for ${safe_req.method_str} ${safe_req.url}",
+                            status: 0u16,
+                        }
+                    },
+                }
+            }
+        }
+
+        if has_body {
+            let ct_r = try { req.with_header("content-type", "application/json")? }
+            match ct_r {
+                .Ok(updated) => { req = updated.with_json_body(encoded_body) },
+                .Err(_) => {
+                    fail ClientReqError {
+                        message: "Invalid content-type header for ${safe_req.method_str} ${safe_req.url}",
+                        status: 0u16,
+                    }
+                },
+            }
+        }
+
+        let start_ms = now_ms()
+        c.stats.total_requests += 1u64
+        let exec_r = try { http.Client.execute(req)? }
+        match exec_r {
+            .Err(err) => {
+                let safe_msg = redact_error_text(err.describe())
+                let duration_ms = calc_duration_ms(start_ms)
+                if attempt < c.max_retries {
+                    let backoff_ms = calc_backoff_ms(attempt)
+                    attempt += 1u64
+                    c.stats.retries += 1u64
+                    let ab = std.json.object()
+                    ab.push("ts", j_str(now_iso()))
+                    ab.push("method", j_str(safe_req.method_str))
+                    ab.push("url", j_str(safe_req.url))
+                    ab.push("status", j_u64(0u64))
+                    ab.push("blocked", j_bool(false))
+                    ab.push("reason", j_str("retry_network_error:$safe_msg"))
+                    ab.push("attempt", j_u64(attempt))
+                    ab.push("durationMs", j_u64(duration_ms))
+                    write_audit(mut c, ab.finish())
+                    std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+                    continue
+                }
+                c.stats.error_count += 1u64
+                let ab = std.json.object()
+                ab.push("ts", j_str(now_iso()))
+                ab.push("method", j_str(safe_req.method_str))
+                ab.push("url", j_str(safe_req.url))
+                ab.push("status", j_u64(0u64))
+                ab.push("blocked", j_bool(false))
+                ab.push("reason", j_str("network_error:$safe_msg"))
+                ab.push("attempt", j_u64(attempt))
+                ab.push("durationMs", j_u64(duration_ms))
+                write_audit(mut c, ab.finish())
+                fail ClientReqError {
+                    message: "Request failed for ${safe_req.method_str} ${safe_req.url}: $safe_msg",
+                    status: 0u16,
+                }
+            },
+            .Ok(res) => {
+                let duration_ms = calc_duration_ms(start_ms)
+                let content_type = res.header("content-type") ?? ""
+
+                if res.status == 401u16 && !skip_auth && !did_refresh {
+                    let refreshed = c.auth.refresh()
+                    if refreshed {
+                        did_refresh = true
+                        c.stats.retries += 1u64
+                        let ab = std.json.object()
+                        ab.push("ts", j_str(now_iso()))
+                        ab.push("method", j_str(safe_req.method_str))
+                        ab.push("url", j_str(safe_req.url))
+                        ab.push("status", j_u64(401u64))
+                        ab.push("blocked", j_bool(false))
+                        ab.push("reason", j_str("auth_refreshed_retry"))
+                        ab.push("durationMs", j_u64(duration_ms))
+                        write_audit(mut c, ab.finish())
+                        continue
+                    }
+                }
+
+                if is_retryable_status(res.status) && attempt < c.max_retries {
+                    let retry_after_ms: Option<u64> = match res.header("retry-after") {
+                        .Some(ra_raw) => parse_retry_after_ms(ra_raw),
+                        .None => .None,
+                    }
+                    let backoff_ms = retry_after_ms ?? calc_backoff_ms(attempt)
+                    if res.status == 429u16 {
+                        let target_ms = now_ms() + backoff_ms.to_i64()
+                        if target_ms > c.throttle_until_ms {
+                            c.throttle_until_ms = target_ms
+                        }
+                    }
+                    attempt += 1u64
+                    c.stats.retries += 1u64
+                    let ab = std.json.object()
+                    ab.push("ts", j_str(now_iso()))
+                    ab.push("method", j_str(safe_req.method_str))
+                    ab.push("url", j_str(safe_req.url))
+                    ab.push("status", j_u64(res.status.to_u64()))
+                    ab.push("blocked", j_bool(false))
+                    ab.push("reason", j_str("retry_status_${res.status}"))
+                    ab.push("attempt", j_u64(attempt))
+                    ab.push("retryDelayMs", j_u64(backoff_ms))
+                    ab.push("durationMs", j_u64(duration_ms))
+                    write_audit(mut c, ab.finish())
+                    std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+                    continue
+                }
+
+                let bytes_len = res.body.len()
+                let raw_text: str = ""
+                let data: std.json.Value = j_null()
+                if !binary {
+                    let txt_opt: Option<str> = try std.text.from_utf8_slice(res.body.view_of())
+                    raw_text = txt_opt ?? ""
+                    if !raw_text.is_empty() {
+                        let trimmed = raw_text.trim()
+                        let looks_json = ascii_lower(content_type).contains("json")
+                            || trimmed.starts_with("{")
+                            || trimmed.starts_with("[")
+                        if looks_json {
+                            data = j_parse(raw_text) ?? j_str(raw_text)
+                        } else {
+                            data = j_str(raw_text)
+                        }
+                    }
+                }
+
+                c.stats.bytes_received += bytes_len
+                if res.status == 403u16 {
+                    c.stats.forbidden_count += 1u64
+                } else if res.status == 404u16 {
+                    c.stats.not_found_count += 1u64
+                } else if res.is_ok() {
+                    c.stats.ok_requests += 1u64
+                } else {
+                    c.stats.error_count += 1u64
+                }
+
+                let ab = std.json.object()
+                ab.push("ts", j_str(now_iso()))
+                ab.push("method", j_str(safe_req.method_str))
+                ab.push("url", j_str(safe_req.url))
+                ab.push("status", j_u64(res.status.to_u64()))
+                ab.push("blocked", j_bool(false))
+                ab.push("bytes", j_u64(bytes_len))
+                ab.push("durationMs", j_u64(duration_ms))
+                ab.push("attempt", j_u64(attempt))
+                write_audit(mut c, ab.finish())
+
+                return HttpResponse {
+                    ok: res.is_ok(),
+                    status: res.status,
+                    data,
+                    raw_text,
+                    body: move res.body,
+                    content_type,
+                    url: safe_req.url,
+                }
+            },
+        }
+    }
+}
+
+pub fn ReadOnlyClient.get(
+    mut c: ReadOnlyClient,
+    path_or_url: str,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ReadOnlyViolation, ClientReqError }
+{
+    c.request("GET", path_or_url, .None, false, false)?
+}
+
+pub fn ReadOnlyClient.post_search(
+    mut c: ReadOnlyClient,
+    path_or_url: str,
+    body: std.json.Value,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ReadOnlyViolation, ClientReqError }
+{
+    c.request("POST", path_or_url, .Some(body.clone()), false, false)?
+}
+
+pub fn ReadOnlyClient.download_binary(
+    mut c: ReadOnlyClient,
+    url: str,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Random }
+    fails { ReadOnlyViolation, ClientReqError }
+{
+    let target_url = build_url(c.base_url, url)
+    let attach_auth = should_attach_auth_for_url(target_url, c.base_url)
+    c.request("GET", url, .None, true, !attach_auth)?
+}

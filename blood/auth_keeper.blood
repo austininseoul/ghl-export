@@ -1,0 +1,536 @@
+namespace ghl_export
+
+pub struct AuthKeeper {
+    pub mode: str,
+    pub pit_token: Option<str>,
+    pub api_version: str,
+    pub location_id_override: Option<str>,
+    pub vulture_refresh: bool,
+    pub session_data: Option<std.json.Value>,
+    pub current_headers: Map<str, str>,
+}
+
+priv fn read_session_file(session_path: Option<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(raw_path) = session_path else { return .None }
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(trimmed)
+    if raw_opt is .Some(raw) {
+        if j_parse(raw) is .Some(v) {
+            if j_is_obj(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn normalize_lower_headers(val_opt: Option<std.json.Value>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let .Some(v) = val_opt else { return out }
+    if !j_is_obj(v) { return out }
+    for pair in j_obj_entries(v) {
+        if j_val_to_str(pair.1) is .Some(sv) {
+            if !sv.trim().is_empty() {
+                out.insert(ascii_lower(pair.0), move sv)
+            }
+        }
+    }
+    out
+}
+
+priv fn strip_bearer_prefix(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 7u64 {
+        let head6: str = t[0..6].clone()
+        if ascii_lower(head6) == "bearer" {
+            let b6 = t.byte(6u64)
+            if b6 == 32u8 || b6 == 9u8 || b6 == 10u8 || b6 == 13u8 {
+                return t[6..t.len()].trim().clone()
+            }
+        }
+    }
+    t.clone()
+}
+
+pub fn decode_jwt_payload(token_opt: Option<str>) -> Option<std.json.Value> {
+    let .Some(tok) = token_opt else { return .None }
+    if tok.trim().is_empty() { return .None }
+    let cleaned = strip_bearer_prefix(tok)
+    let parts = cleaned.split(".")
+    if parts.len() < 2u64 { return .None }
+    let p1: str = parts[1].clone()
+    if p1.is_empty() { return .None }
+    let b64 = p1.replace("-", "+").replace("_", "/")
+    let rem = b64.len() % 4u64
+    if rem == 1u64 { return .None }
+    if rem == 2u64 {
+        b64.push("==")
+    } else if rem == 3u64 {
+        b64.push("=")
+    }
+    let decoded_res = try { std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)? }
+    let .Ok(decoded) = decoded_res else { return .None }
+    let text_res = try { std.text.from_utf8_slice(decoded.view_of())? }
+    let .Ok(text) = text_res else { return .None }
+    if j_parse(text) is .Some(v) {
+        if j_is_obj(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn extract_jwt_payload(ak: AuthKeeper) -> Option<std.json.Value> {
+    if decode_jwt_payload(ak.current_headers.lookup_str("authorization")) is .Some(p) {
+        return .Some(p)
+    }
+    if decode_jwt_payload(ak.current_headers.lookup_str("token-id")) is .Some(p) {
+        return .Some(p)
+    }
+    decode_jwt_payload(ak.pit_token)
+}
+
+pub fn AuthKeeper.create(
+    session_path: Option<str>,
+    pit_token: Option<str>,
+    api_version: str,
+    location_id: Option<str>,
+    vulture_refresh: bool,
+) -> AuthKeeper needs { std.sys.Fs } {
+    let eff_ver = if api_version.trim().is_empty() { DEFAULT_API_VERSION } else { api_version.clone() }
+    let clean_pit: Option<str> = match pit_token {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t.clone()) },
+        .None => .None,
+    }
+    let clean_loc: Option<str> = match location_id {
+        .Some(l) => if l.is_empty() { .None } else { .Some(l.clone()) },
+        .None => .None,
+    }
+    let session_data = read_session_file(session_path)
+    let hdr_val: Option<std.json.Value> = match session_data {
+        .Some(sd) => j_get(sd, "headers"),
+        .None => .None,
+    }
+    let current_headers = normalize_lower_headers(hdr_val)
+    let mode: str = if clean_pit is .Some(_) {
+        "pit"
+    } else if session_data is .Some(_) {
+        "session"
+    } else {
+        "none"
+    }
+    AuthKeeper {
+        mode,
+        pit_token: clean_pit,
+        api_version: eff_ver,
+        location_id_override: clean_loc,
+        vulture_refresh,
+        session_data,
+        current_headers,
+    }
+}
+
+pub fn AuthKeeper.get_mode(ak: AuthKeeper) -> str {
+    ak.mode.clone()
+}
+
+pub fn AuthKeeper.get_company_id(ak: AuthKeeper) -> Option<str> {
+    if ak.session_data is .Some(sd) {
+        if j_opt_str_field(sd, "companyId") is .Some(cid) {
+            return .Some(cid)
+        }
+    }
+    if extract_jwt_payload(ak) is .Some(payload) {
+        return j_first_opt_str(payload, ["companyId", "company_id"])
+    }
+    .None
+}
+
+pub fn AuthKeeper.get_location_id(ak: AuthKeeper) -> Option<str> {
+    if ak.location_id_override is .Some(lid) {
+        if !lid.is_empty() {
+            return .Some(lid.clone())
+        }
+    }
+    if ak.session_data is .Some(sd) {
+        if j_opt_str_field(sd, "locationId") is .Some(lid) {
+            return .Some(lid)
+        }
+    }
+    if extract_jwt_payload(ak) is .Some(payload) {
+        return j_first_opt_str(payload, ["locationId", "location_id", "activeLocation"])
+    }
+    .None
+}
+
+pub fn AuthKeeper.get_headers(ak: AuthKeeper) -> Vec<(str, str)> {
+    if ak.mode == "pit" {
+        let tok = ak.pit_token ?? ""
+        return [
+            ("authorization", "Bearer $tok"),
+            ("version", ak.api_version.clone()),
+            ("accept", "application/json"),
+        ]
+    }
+    if ak.mode == "session" {
+        let ver = ak.current_headers.lookup_str("version") ?? ak.api_version.clone()
+        let channel = ak.current_headers.lookup_str("channel") ?? "APP"
+        let source = ak.current_headers.lookup_str("source") ?? "WEB_USER"
+        let out: Vec<(str, str)> = [
+            ("version", ver),
+            ("channel", channel),
+            ("source", source),
+            ("origin", "https://app.gohighlevel.com"),
+            ("referer", "https://app.gohighlevel.com/"),
+            ("accept", "application/json"),
+        ]
+        if ak.current_headers.lookup_str("token-id") is .Some(tid) {
+            out.push(("token-id", tid))
+        }
+        if ak.current_headers.lookup_str("authorization") is .Some(auth) {
+            out.push(("authorization", auth))
+        }
+        return out
+    }
+    [
+        ("version", ak.api_version.clone()),
+        ("accept", "application/json"),
+    ]
+}
+
+priv fn pick_free_local_port() -> Option<u16> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let fd_res = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? }
+    let .Ok(fd) = fd_res else { return .None }
+    let port_res = try { std.sys.Net.local_port(fd)? }
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(p) => if p == 0u16 { .None } else { .Some(p) },
+        .Err(_) => .None,
+    }
+}
+
+priv fn random_bytes_16() -> [u8; 16] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16u64) ?? Vec.filled(16u64, 0u8)
+    let out: [u8; 16] = [0u8; 16]
+    let n = std.num.min<u64>(16u64, raw.len())
+    for i in 0..n {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn random_mask_4() -> [u8; 4] needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(4u64) ?? Vec.filled(4u64, 0u8)
+    let out: [u8; 4] = [0u8; 4]
+    let n = std.num.min<u64>(4u64, raw.len())
+    for i in 0..n {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn extract_cdp_ws_url(body_text: str) -> Option<str> {
+    let .Some(parsed) = j_parse(body_text) else { return .None }
+    if j_is_obj(parsed) {
+        return j_opt_str_field(parsed, "webSocketDebuggerUrl")
+    }
+    let items = j_as_list(parsed)
+    for item in items {
+        if j_str_field(item, "type", "") == "page" {
+            if j_opt_str_field(item, "webSocketDebuggerUrl") is .Some(ws_url) {
+                return .Some(ws_url)
+            }
+        }
+    }
+    for item in items {
+        if j_opt_str_field(item, "webSocketDebuggerUrl") is .Some(ws_url) {
+            return .Some(ws_url)
+        }
+    }
+    .None
+}
+
+priv fn loopback_http_get_body(port: u16, path: str) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let sock_r = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))? }
+    let .Ok(sock) = sock_r else { return .None }
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = try { std.sys.Net.set_nonblocking(sock, true)? }
+
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(sock, req)? }
+    if sent is .Err(_) { return .None }
+
+    let raw = std.bytes.Bytes.with_capacity(8192u64)
+    let deadline = now_ms() + 2_000i64
+    while now_ms() < deadline {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let rd = try { std.sys.Net.recv_upto(sock, mut chunk, 4096u64)? }
+        match rd {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                raw.push_bytes(chunk.view_of())
+            },
+            .Err(ioe) => {
+                if ioe.kind is std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(15i64))
+                } else {
+                    break
+                }
+            },
+        }
+    }
+    let text = raw.to_str() ?? ""
+    if (try text.find("\r\n\r\n")) is .Ok(sep) {
+        let head = text[0..sep].clone()
+        if !head.contains(" 200 ") { return .None }
+        return .Some(text[(sep + 4u64)..text.len()].clone())
+    }
+    .None
+}
+
+priv fn fetch_cdp_ws_url(port: u16) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    if loopback_http_get_body(port, "/json") is .Some(txt) {
+        if extract_cdp_ws_url(txt) is .Some(u) { return .Some(u) }
+    }
+    if loopback_http_get_body(port, "/json/new") is .Some(txt) {
+        if extract_cdp_ws_url(txt) is .Some(u) { return .Some(u) }
+    }
+    .None
+}
+
+priv fn ws_flush_tx(fd: std.os.Fd, mut ws: http.WsClient) -> bool needs { std.sys.Net } {
+    while ws.has_tx() {
+        let tx = ws.tx_view()
+        let n = tx.len()
+        if n == 0u64 { break }
+        let send_r = try { std.sys.Net.send(fd, tx)? }
+        if send_r is .Err(_) {
+            return false
+        }
+        ws.consume_tx(n)
+    }
+    true
+}
+
+priv fn ws_send_cdp(fd: std.os.Fd, mut ws: http.WsClient, payload: str) -> bool needs { std.sys.Net, std.sys.Random } {
+    let mask = random_mask_4()
+    let send_r = try { ws.send_text(payload, mask)? }
+    if send_r is .Err(_) { return false }
+    ws_flush_tx(fd, mut ws)
+}
+
+priv fn build_vulture_init_script(local_storage_opt: Option<std.json.Value>) -> str {
+    let ls_json = match local_storage_opt {
+        .Some(v) => if j_is_obj(v) { j_encode(v) } else { "null" },
+        .None => "null",
+    }
+    let script: str = "(function(){try{var lsData="
+    script.push(ls_json)
+    script.push(";if(lsData&&typeof lsData===\"object\"&&window.location.hostname.endsWith(\"gohighlevel.com\")){for(var k in lsData){if(Object.prototype.hasOwnProperty.call(lsData,k)){window.localStorage.setItem(k,String(lsData[k]));}}}}catch(e){}var origFetch=window.fetch;if(typeof origFetch===\"function\"){window.fetch=function(input,init){var m=String((init&&init.method)||\"GET\").toUpperCase();if(m!==\"GET\"&&m!==\"HEAD\"&&m!==\"OPTIONS\"){return Promise.reject(new Error(\"Blocked mutating fetch \"+m));}return origFetch.call(this,input,init);};}var origOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method){var m=String(method||\"GET\").toUpperCase();if(m!==\"GET\"&&m!==\"HEAD\"&&m!==\"OPTIONS\"){throw new Error(\"Blocked mutating XHR \"+m);}return origOpen.apply(this,arguments);};})();")
+    script
+}
+
+priv fn cdp_command_json(id: i64, method: str, params: std.json.Value) -> str {
+    let obj = std.json.object()
+    obj.push("id", j_i64(id))
+    obj.push("method", j_str(method))
+    obj.push("params", params)
+    j_encode(obj.finish())
+}
+
+pub fn AuthKeeper.refresh(mut ak: AuthKeeper) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    if !ak.vulture_refresh || ak.mode != "session" {
+        return false
+    }
+    let .Some(sd) = ak.session_data else { return false }
+    let cookies_list = j_list_field(sd, "cookies")
+    let has_cookies = cookies_list.len() > 0u64
+    let ls_opt = j_get(sd, "localStorage")
+    let has_local_storage = match ls_opt {
+        .Some(ls) => j_is_obj(ls) && j_obj_entries(ls).len() > 0u64,
+        .None => false,
+    }
+    if !has_cookies && !has_local_storage {
+        return false
+    }
+    let .Some(effective_loc) = ak.get_location_id() else { return false }
+    let .Some(port) = pick_free_local_port() else { return false }
+
+    let vulture_bin = std.sys.Env.var_non_empty("VULTURE_BIN") ?? "vulture"
+    let cmd = std.sys.command(vulture_bin)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "$port")
+    std.sys.arg(mut cmd, "--realtime")
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child_res = try { std.sys.spawn_io(cmd, spawn_opts)? }
+    let .Ok(child) = child_res else { return false }
+    defer child.abort()
+
+    let ready_deadline = now_ms() + 8_000i64
+    let ws_url_opt: Option<str> = .None
+    while now_ms() < ready_deadline {
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            return false
+        }
+        if fetch_cdp_ws_url(port) is .Some(u) {
+            ws_url_opt = .Some(u)
+            break
+        }
+        std.time.sleep(std.time.millis(150i64))
+    }
+    let .Some(ws_url) = ws_url_opt else { return false }
+
+    let parsed_ws_r = try { std.url.parse(ws_url)? }
+    let .Ok(parsed_ws) = parsed_ws_r else { return false }
+    let ws_target: str = match parsed_ws.query {
+        .Some(q) => "${parsed_ws.path}?$q",
+        .None => parsed_ws.path.clone(),
+    }
+    let ws_port: u16 = parsed_ws.port ?? port
+
+    let conn_timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let sock_r = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(ws_port), .Some(conn_timeout))? }
+    let .Ok(sock) = sock_r else { return false }
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = try { std.sys.Net.set_nonblocking(sock, true)? }
+
+    let nonce = random_bytes_16()
+    let empty_hdrs: Vec<(str, str)> = []
+    let ws_r = try { http.WsClient.connect("127.0.0.1:$ws_port", ws_target, nonce, empty_hdrs.view_of(), .None, http.WsClientConfig {})? }
+    let .Ok(ws) = ws_r else { return false }
+    if !ws_flush_tx(sock, mut ws) { return false }
+
+    let open_deadline = now_ms() + 5_000i64
+    let opened = false
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    while now_ms() < open_deadline && !opened {
+        rx_buf.clear()
+        let rd = try { std.sys.Net.recv_upto(sock, mut rx_buf, 8192u64)? }
+        match rd {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                let events: Vec<http.WsEvent> = []
+                let recv_r = try { ws.receive(rx_buf.view_of(), mut events)? }
+                if recv_r is .Err(_) { return false }
+                for ev in events {
+                    if ev is .Opened { .. } {
+                        opened = true
+                    } else if ev is .Closed(_) {
+                        return false
+                    }
+                }
+            },
+            .Err(ioe) => {
+                if ioe.kind is std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(25i64))
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    if !opened { return false }
+
+    let empty_obj = std.json.object().finish()
+    if !ws_send_cdp(sock, mut ws, cdp_command_json(1i64, "Network.enable", empty_obj)) { return false }
+    if !ws_send_cdp(sock, mut ws, cdp_command_json(2i64, "Page.enable", empty_obj)) { return false }
+
+    if has_cookies {
+        if j_get(sd, "cookies") is .Some(cookies_val) {
+            let cp = std.json.object()
+            cp.push("cookies", cookies_val)
+            if !ws_send_cdp(sock, mut ws, cdp_command_json(3i64, "Network.setCookies", cp.finish())) { return false }
+        }
+    }
+
+    let init_js = build_vulture_init_script(if has_local_storage { ls_opt } else { .None })
+    let sp = std.json.object()
+    sp.push("source", j_str(init_js))
+    if !ws_send_cdp(sock, mut ws, cdp_command_json(4i64, "Page.addScriptToEvaluateOnNewDocument", sp.finish())) {
+        return false
+    }
+
+    let dashboard_url = "https://app.gohighlevel.com/v2/location/${url_encode_component(effective_loc)}/dashboard"
+    let np = std.json.object()
+    np.push("url", j_str(dashboard_url))
+    if !ws_send_cdp(sock, mut ws, cdp_command_json(5i64, "Page.navigate", np.finish())) {
+        return false
+    }
+
+    let captured_token_id: Option<str> = .None
+    let captured_auth: Option<str> = .None
+    let capture_deadline = now_ms() + 10_000i64
+    let closed = false
+
+    while now_ms() < capture_deadline && !(captured_token_id is .Some(_)) && !closed {
+        if ws.has_pending_reply() {
+            let _ = ws.encode_next_reply(random_mask_4())
+            let _ = ws_flush_tx(sock, mut ws)
+        }
+        rx_buf.clear()
+        let rd = try { std.sys.Net.recv_upto(sock, mut rx_buf, 16384u64)? }
+        match rd {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let events: Vec<http.WsEvent> = []
+                let recv_r = try { ws.receive(rx_buf.view_of(), mut events)? }
+                if recv_r is .Err(_) { break }
+                for ev in events {
+                    match ev {
+                        .Message(.Text(txt)) => {
+                            if j_parse(txt) is .Some(msg) {
+                                if j_str_field(msg, "method", "") == "Network.requestWillBeSent" {
+                                    if j_get_path(msg, "params", "request") is .Some(req_obj) {
+                                        let req_url = j_str_field(req_obj, "url", "")
+                                        if req_url.contains("leadconnectorhq.com") || req_url.contains("gohighlevel.com") {
+                                            if j_get(req_obj, "headers") is .Some(hdrs_val) {
+                                                let norm = normalize_lower_headers(.Some(hdrs_val))
+                                                if norm.lookup_str("token-id") is .Some(tid) {
+                                                    captured_token_id = .Some(tid)
+                                                }
+                                                if norm.lookup_str("authorization") is .Some(auth) {
+                                                    captured_auth = .Some(auth)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .Closed(_) => { closed = true },
+                        _ => (),
+                    }
+                }
+            },
+            .Err(ioe) => {
+                if ioe.kind is std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(50i64))
+                } else {
+                    break
+                }
+            },
+        }
+    }
+
+    let _ = try { ws.close(http.WsClose.normal(), random_mask_4())? }
+    let _ = ws_flush_tx(sock, mut ws)
+
+    if captured_token_id is .Some(tid) {
+        ak.current_headers.insert("token-id", move tid)
+        if captured_auth is .Some(auth) {
+            ak.current_headers.insert("authorization", move auth)
+        }
+        return true
+    }
+    false
+}

@@ -1,0 +1,223 @@
+namespace ghl_export
+
+pub linear struct CheckpointStore {
+    pub db: bsqlite.Database,
+    pub is_memory: bool,
+}
+
+pub fn CheckpointStore.open(db_path: str) -> CheckpointStore needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let is_mem = db_path.is_empty() || db_path == ":memory:"
+    if !is_mem {
+        if (try std.path.parent(db_path)) is .Ok(parent) {
+            if !parent.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(parent)? }
+            }
+        }
+    }
+    let db = if is_mem {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(db_path)?
+    }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    if !is_mem {
+        let _ = try { db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")? }
+    }
+    let cs = CheckpointStore {
+        db,
+        is_memory: is_mem,
+    }
+    errdefer CheckpointStore.close(move cs)
+    let _ = cs.db.exec("CREATE TABLE IF NOT EXISTS _export_checkpoints (task_key TEXT PRIMARY KEY, domain TEXT NOT NULL, resource TEXT NOT NULL, status TEXT NOT NULL, cursor_json TEXT, row_count INTEGER NOT NULL DEFAULT 0, error_msg TEXT, updated_at TEXT NOT NULL);")?
+    cs
+}
+
+pub fn CheckpointStore.close(move cs: CheckpointStore) needs { std.sys.Fs } {
+    let CheckpointStore { db, is_memory } = move cs
+    if !is_memory {
+        let _ = try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);")? }
+    }
+    bsqlite.Database.close(move db)
+}
+
+pub fn CheckpointStore.mark_running(
+    mut cs: CheckpointStore,
+    task_key: str,
+    domain: str,
+    resource: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(task_key),
+        v_text(domain),
+        v_text(resource),
+        v_text(now_iso()),
+    ]
+    let _ = try {
+        cs.db.exec_params(
+            "INSERT INTO _export_checkpoints (task_key, domain, resource, status, cursor_json, row_count, error_msg, updated_at) VALUES (?, ?, ?, \x27running\x27, NULL, 0, NULL, ?) ON CONFLICT(task_key) DO UPDATE SET domain = excluded.domain, resource = excluded.resource, status = \x27running\x27, error_msg = NULL, updated_at = excluded.updated_at",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn CheckpointStore.save_cursor(
+    mut cs: CheckpointStore,
+    task_key: str,
+    cursor_json: Option<str>,
+    row_count: Option<i64>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_opt_text(cursor_json),
+        v_opt_int(row_count),
+        v_text(now_iso()),
+        v_text(task_key),
+    ]
+    let _ = try {
+        cs.db.exec_params(
+            "UPDATE _export_checkpoints SET cursor_json = ?, row_count = COALESCE(?, row_count), updated_at = ? WHERE task_key = ?",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn CheckpointStore.mark_done(
+    mut cs: CheckpointStore,
+    task_key: str,
+    row_count: Option<i64>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_opt_int(row_count),
+        v_text(now_iso()),
+        v_text(task_key),
+    ]
+    let _ = try {
+        cs.db.exec_params(
+            "UPDATE _export_checkpoints SET status = \x27done\x27, row_count = COALESCE(?, row_count), error_msg = NULL, updated_at = ? WHERE task_key = ?",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn CheckpointStore.mark_forbidden(
+    mut cs: CheckpointStore,
+    task_key: str,
+    reason: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(reason),
+        v_text(now_iso()),
+        v_text(task_key),
+    ]
+    let _ = try {
+        cs.db.exec_params(
+            "UPDATE _export_checkpoints SET status = \x27forbidden\x27, error_msg = ?, updated_at = ? WHERE task_key = ?",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn CheckpointStore.mark_error(
+    mut cs: CheckpointStore,
+    task_key: str,
+    err_msg: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        v_text(err_msg),
+        v_text(now_iso()),
+        v_text(task_key),
+    ]
+    let _ = try {
+        cs.db.exec_params(
+            "UPDATE _export_checkpoints SET status = \x27error\x27, error_msg = ?, updated_at = ? WHERE task_key = ?",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn CheckpointStore.is_done(mut cs: CheckpointStore, task_key: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(task_key)]
+    let r = try {
+        cs.db.query_params(
+            "SELECT status FROM _export_checkpoints WHERE task_key = ?",
+            params.view_of(),
+        )?
+    }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0u64 && rs.rows[0].vals.len() > 0u64 {
+            if rs.rows[0].vals[0].as_str() is .Some(st) {
+                return st == "done"
+            }
+        }
+    }
+    false
+}
+
+priv fn hydrate_checkpoint_row(vals: [bsqlite.OwnedVal]) -> (str, i64, std.json.Value) {
+    let task_key = if vals.len > 0u64 { vals[0].as_str() ?? "" } else { "" }
+    let domain = if vals.len > 1u64 { vals[1].as_str() ?? "" } else { "" }
+    let resource = if vals.len > 2u64 { vals[2].as_str() ?? "" } else { "" }
+    let status = if vals.len > 3u64 { vals[3].as_str() ?? "" } else { "" }
+    let cursor_json_opt: Option<str> = if vals.len > 4u64 { vals[4].as_str() } else { .None }
+    let row_count: i64 = if vals.len > 5u64 { vals[5].as_i64() ?? 0i64 } else { 0i64 }
+    let error_msg_opt: Option<str> = if vals.len > 6u64 { vals[6].as_str() } else { .None }
+    let updated_at = if vals.len > 7u64 { vals[7].as_str() ?? "" } else { "" }
+
+    let cursor_val: std.json.Value = match cursor_json_opt {
+        .Some(cj) => j_parse(cj) ?? j_null(),
+        .None => j_null(),
+    }
+
+    let obj = std.json.object()
+    obj.push("task_key", j_str(task_key))
+    obj.push("domain", j_str(domain))
+    obj.push("resource", j_str(resource))
+    obj.push("status", j_str(status))
+    match cursor_json_opt {
+        .Some(cj) => obj.push("cursor_json", j_str(cj)),
+        .None => obj.push("cursor_json", j_null()),
+    }
+    obj.push("row_count", j_i64(row_count))
+    match error_msg_opt {
+        .Some(em) => obj.push("error_msg", j_str(em)),
+        .None => obj.push("error_msg", j_null()),
+    }
+    obj.push("updated_at", j_str(updated_at))
+    obj.push("cursor", cursor_val)
+    (status, row_count, obj.finish())
+}
+
+pub fn CheckpointStore.summary_json(mut cs: CheckpointStore) -> std.json.Value needs { std.sys.Fs } {
+    let tasks: Vec<std.json.Value> = []
+    let by_status = Map.new<str, u64>()
+    let total_rows: i64 = 0i64
+    let r = try {
+        cs.db.query("SELECT task_key, domain, resource, status, cursor_json, row_count, error_msg, updated_at FROM _export_checkpoints ORDER BY task_key ASC")?
+    }
+    if r is .Ok(rs) {
+        for row in rs.rows {
+            let (st, rc, item) = hydrate_checkpoint_row(row.vals.view_of())
+            let prev = by_status.lookup_str(st) ?? 0u64
+            by_status.insert(st.clone(), prev + 1u64)
+            total_rows += rc
+            tasks.push(item)
+        }
+    }
+    let done_cnt = by_status.lookup_str("done") ?? 0u64
+    let running_cnt = by_status.lookup_str("running") ?? 0u64
+    let forbidden_cnt = by_status.lookup_str("forbidden") ?? 0u64
+    let error_cnt = by_status.lookup_str("error") ?? 0u64
+    let bs_obj = std.json.object()
+    for pair in by_status.entries() {
+        bs_obj.push(pair.0, j_u64(pair.1))
+    }
+    let out = std.json.object()
+    out.push("total", j_u64(tasks.len()))
+    out.push("done", j_u64(done_cnt))
+    out.push("running", j_u64(running_cnt))
+    out.push("forbidden", j_u64(forbidden_cnt))
+    out.push("error", j_u64(error_cnt))
+    out.push("totalRows", j_i64(total_rows))
+    out.push("byStatus", bs_obj.finish())
+    out.push("tasks", j_list(move tasks))
+    out.finish()
+}
