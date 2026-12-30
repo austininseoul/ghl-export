@@ -1,0 +1,35 @@
+namespace ghl_export
+
+test "read-only contract blocks all mutating methods and non-allowlisted POSTs" {
+    assert check_read_only_request("GET", "/locations/loc_1") is .Allowed { .. }
+    assert check_read_only_request("HEAD", "https://backend.leadconnectorhq.com/locations/loc_1") is .Allowed { .. }
+    assert check_read_only_request("POST", "/contacts/search/2") is .Allowed { .. }
+    assert check_read_only_request("POST", "/opportunities/search") is .Allowed { .. }
+    assert check_read_only_request("POST", "/conversations/search") is .Allowed { .. }
+    assert check_read_only_request("POST", "/objects/custom_cars/records/search") is .Allowed { .. }
+    assert check_read_only_request("POST", "/social-media-posting/loc_1/posts/list") is .Allowed { .. }
+
+    assert check_read_only_request("POST", "/contacts/") is .Blocked { .. }
+    assert check_read_only_request("POST", "/contacts/upsert") is .Blocked { .. }
+    assert check_read_only_request("POST", "/conversations/messages") is .Blocked { .. }
+    assert check_read_only_request("POST", "/workflows/wf_1/enroll") is .Blocked { .. }
+    assert check_read_only_request("POST", "/oauth/token") is .Blocked { .. }
+    assert check_read_only_request("PUT", "/contacts/c_1") is .Blocked { .. }
+    assert check_read_only_request("PATCH", "/contacts/c_1") is .Blocked { .. }
+    assert check_read_only_request("DELETE", "/contacts/c_1") is .Blocked { .. }
+}
+
+test "in-memory ExportDb applies all 5 migrations and FK ensurers with 0 FK violations" {
+    provide { std.sys.Host } {
+        let db = ExportDb.open(":memory:")?
+        defer ExportDb.close(move db)
+        let lid = ensure_location(mut db, .Some("loc_1"), .Some("cmp_1"), .Some("Clinic"))?
+        assert lid == "loc_1"
+        let cid = ensure_contact(mut db, .Some("cnt_1"), .Some("loc_1"))?
+        assert cid == .Some("cnt_1")
+        let tid = ensure_tag(mut db, .Some("loc_1"), "vip", .None)?
+        assert tid is .Some(_)
+        assert db.fk_check().is_empty()
+        assert pg_table_order().len() == 110u64
+    }
+}

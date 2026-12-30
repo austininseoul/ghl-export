@@ -1,0 +1,468 @@
+namespace ghl_export
+
+pub fn v_null() -> bsqlite.OwnedVal { .Null }
+pub fn v_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+pub fn v_int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+pub fn v_real(f: f64) -> bsqlite.OwnedVal { .Real(f) }
+pub fn v_bool(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+pub fn v_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => .Null,
+    }
+}
+
+pub fn v_opt_int(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+pub fn v_opt_real(opt: Option<f64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(f) => .Real(f),
+        .None => .Null,
+    }
+}
+
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn is_safe_collection_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0 || b.len > 64 { return false }
+    let c0 = b[0]
+    if !(c0 >= 97u8 && c0 <= 122u8) { return false }
+    for i in 1..b.len {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub linear struct ExportDb {
+    pub db: bsqlite.Database,
+    pub path: str,
+    pub is_memory: bool,
+    pub created_doc_tables: Set<str>,
+    pub hook_guards: Set<str>,
+}
+
+pub fn ExportDb.open(path: str) -> ExportDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let is_mem = path.is_empty() || path == ":memory:"
+    if !is_mem {
+        if (try std.path.parent(path)) is .Ok(parent) {
+            if !parent.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(parent)? }
+            }
+        }
+    }
+    let db = if is_mem {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(path)?
+    }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    if !is_mem {
+        let _ = try { db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")? }
+    }
+    let edb = ExportDb {
+        db,
+        path: if is_mem { ":memory:" } else { path.clone() },
+        is_memory: is_mem,
+        created_doc_tables: Set.new<str>(),
+        hook_guards: Set.new<str>(),
+    }
+    errdefer ExportDb.close(move edb)
+    let _ = edb.db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);")?
+    edb.run_migrations()?
+    let _ = edb.db.exec("PRAGMA foreign_keys = ON;")?
+    edb
+}
+
+pub fn ExportDb.close(move edb: ExportDb) needs { std.sys.Fs } {
+    let ExportDb { db, path: _, is_memory, created_doc_tables: _, hook_guards: _ } = move edb
+    if !is_memory {
+        let _ = try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);")? }
+    }
+    bsqlite.Database.close(move db)
+}
+
+pub fn ExportDb.run_migrations(mut edb: ExportDb) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = edb.db.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, filename TEXT NOT NULL, applied_at TEXT NOT NULL);")?
+    let applied_rows = edb.db.query("SELECT version FROM schema_migrations")?
+    let applied = Set.new<str>()
+    for row in applied_rows.rows {
+        if row.vals.len() > 0 {
+            if row.vals[0].as_str() is .Some(v) {
+                let _ = applied.insert(move v)
+            }
+        }
+    }
+    let migs = all_migrations()
+    for mig in migs {
+        let filename = mig.0.clone()
+        let sql = mig.1.clone()
+        let version: str = if (try filename.find("_")) is .Ok(idx) {
+            filename[0..idx].clone()
+        } else {
+            filename.clone()
+        }
+        if applied.contains(version) { continue }
+        let _ = edb.db.exec(sql)?
+        let ts = now_iso()
+        let params: Vec<bsqlite.OwnedVal> = [v_text(version), v_text(filename), v_text(ts)]
+        let _ = edb.db.exec_params(
+            "INSERT OR IGNORE INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
+            params.view_of(),
+        )?
+    }
+}
+
+pub fn ExportDb.exec(mut edb: ExportDb, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = edb.db.exec(sql)?
+}
+
+pub fn ExportDb.exec_params(mut edb: ExportDb, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    edb.db.exec_params(sql, params)?
+}
+
+pub fn ExportDb.query(mut edb: ExportDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    edb.db.query(sql)?
+}
+
+pub fn ExportDb.query_params(mut edb: ExportDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    edb.db.query_params(sql, params)?
+}
+
+pub fn ExportDb.upsert_row(
+    mut edb: ExportDb,
+    table: str,
+    cols: Vec<str>,
+    params: Vec<bsqlite.OwnedVal>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let col_list = std.text.join(cols, ", ")
+    let qmarks: Vec<str> = []
+    let updates: Vec<str> = []
+    for c in cols {
+        qmarks.push("?")
+        if c != "id" && c != "created_at" {
+            updates.push("$c = excluded.$c")
+        }
+    }
+    let ph = std.text.join(qmarks, ", ")
+    let upd = std.text.join(updates, ", ")
+    let sql = if upd.is_empty() {
+        "INSERT INTO $table ($col_list) VALUES ($ph) ON CONFLICT(id) DO NOTHING"
+    } else {
+        "INSERT INTO $table ($col_list) VALUES ($ph) ON CONFLICT(id) DO UPDATE SET $upd"
+    }
+    let _ = edb.db.exec_params(sql, params.view_of())?
+}
+
+pub fn ExportDb.table_exists(mut edb: ExportDb, table_name: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(table_name)]
+    let r = try {
+        edb.db.query_params(
+            "SELECT 1 FROM sqlite_master WHERE type = \x27table\x27 AND name = ?",
+            params.view_of(),
+        )?
+    }
+    match r {
+        .Ok(rs) => !rs.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+pub fn ExportDb.fk_check(mut edb: ExportDb) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let r = try { edb.db.query("PRAGMA foreign_key_check")? }
+    if r is .Ok(rs) {
+        for row in rs.rows {
+            let tbl = if row.vals.len() > 0 { row.vals[0].as_str() ?? "?" } else { "?" }
+            let rowid = if row.vals.len() > 1 { row.vals[1].as_i64() ?? 0 } else { 0 }
+            let parent = if row.vals.len() > 2 { row.vals[2].as_str() ?? "?" } else { "?" }
+            out.push("$tbl(rowid=$rowid)->$parent")
+        }
+    }
+    out
+}
+
+pub fn ExportDb.count_table(mut edb: ExportDb, table_name: str) -> i64 needs { std.sys.Fs } {
+    let q = quote_ident(table_name)
+    let r = try { edb.db.query("SELECT COUNT(*) AS n FROM $q")? }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+            return rs.rows[0].vals[0].as_i64() ?? 0i64
+        }
+    }
+    0i64
+}
+
+pub fn ExportDb.kv_get(mut edb: ExportDb, k: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(k)]
+    let r = try { edb.db.query_params("SELECT v FROM kv WHERE k = ?", params.view_of())? }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+            if rs.rows[0].vals[0].as_str() is .Some(raw) {
+                return j_parse(raw)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExportDb.kv_get_str(mut edb: ExportDb, k: str) -> Option<str> needs { std.sys.Fs } {
+    if edb.kv_get(k) is .Some(v) {
+        j_val_to_str(v)
+    } else {
+        .None
+    }
+}
+
+pub fn ExportDb.kv_set(mut edb: ExportDb, k: str, v: std.json.Value) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(k), v_text(j_encode(v))]
+    let _ = edb.db.exec_params(
+        "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params.view_of(),
+    )?
+}
+
+pub fn ExportDb.kv_del(mut edb: ExportDb, k: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [v_text(k)]
+    let _ = edb.db.exec_params("DELETE FROM kv WHERE k = ?", params.view_of())?
+}
+
+pub fn ExportDb.ensure_doc_table(mut edb: ExportDb, col: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if edb.created_doc_tables.contains(col) { return }
+    let tbl = "doc_$col"
+    let _ = edb.db.exec(
+        "CREATE TABLE IF NOT EXISTS $tbl (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+    )?
+    let _ = edb.created_doc_tables.insert(col.clone())
+}
+
+pub fn ExportDb.doc_put_raw(mut edb: ExportDb, col: str, doc: std.json.Value) -> (std.json.Value, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    edb.ensure_doc_table(col)?
+    let id = match j_opt_str_field(doc, "id") {
+        .Some(existing) => existing,
+        .None => random_uuid_v4(),
+    }
+    let full = j_obj_set(doc, "id", j_str(id))
+    let existed = edb.doc_has(col, id)
+    let ts = now_ms()
+    let tbl = "doc_$col"
+    let params: Vec<bsqlite.OwnedVal> = [v_text(id), v_text(j_encode(full)), v_int(ts), v_int(ts)]
+    let _ = edb.db.exec_params(
+        "INSERT INTO $tbl (id, data, created_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+        params.view_of(),
+    )?
+    (full, !existed)
+}
+
+pub fn ExportDb.doc_get(mut edb: ExportDb, col: str, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let tbl = "doc_$col"
+    if !edb.created_doc_tables.contains(col) && !edb.table_exists(tbl) {
+        return .None
+    }
+    let params: Vec<bsqlite.OwnedVal> = [v_text(id)]
+    let r = try { edb.db.query_params("SELECT data FROM $tbl WHERE id = ?", params.view_of())? }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+            if rs.rows[0].vals[0].as_str() is .Some(raw) {
+                return j_parse(raw)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ExportDb.doc_has(mut edb: ExportDb, col: str, id: str) -> bool needs { std.sys.Fs } {
+    let tbl = "doc_$col"
+    if !edb.created_doc_tables.contains(col) && !edb.table_exists(tbl) {
+        return false
+    }
+    let params: Vec<bsqlite.OwnedVal> = [v_text(id)]
+    let r = try { edb.db.query_params("SELECT 1 FROM $tbl WHERE id = ?", params.view_of())? }
+    if r is .Ok(rs) { !rs.is_empty() } else { false }
+}
+
+pub fn ExportDb.doc_patch_raw(mut edb: ExportDb, col: str, id: str, patch: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cur) = edb.doc_get(col, id) else { return .None }
+    let next = j_obj_set(j_obj_merge(cur, patch), "id", j_str(id))
+    let ts = now_ms()
+    let tbl = "doc_$col"
+    let params: Vec<bsqlite.OwnedVal> = [v_text(j_encode(next)), v_int(ts), v_text(id)]
+    let _ = edb.db.exec_params("UPDATE $tbl SET data = ?, updated_at = ? WHERE id = ?", params.view_of())?
+    .Some(next)
+}
+
+pub fn ExportDb.doc_all(mut edb: ExportDb, col: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let tbl = "doc_$col"
+    if !edb.created_doc_tables.contains(col) && !edb.table_exists(tbl) {
+        return out
+    }
+    let r = try { edb.db.query("SELECT data FROM $tbl ORDER BY created_at ASC, rowid ASC")? }
+    if r is .Ok(rs) {
+        for row in rs.rows {
+            if row.vals.len() > 0 {
+                if row.vals[0].as_str() is .Some(raw) {
+                    if j_parse(raw) is .Some(v) {
+                        out.push(move v)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn ExportDb.doc_count(mut edb: ExportDb, col: str) -> i64 needs { std.sys.Fs } {
+    let tbl = "doc_$col"
+    if !edb.created_doc_tables.contains(col) && !edb.table_exists(tbl) {
+        return 0i64
+    }
+    edb.count_table(tbl)
+}
+
+pub fn ExportDb.doc_tables(mut edb: ExportDb) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let r = try {
+        edb.db.query("SELECT name FROM sqlite_master WHERE type = \x27table\x27 AND name LIKE \x27doc_%\x27 ORDER BY name")?
+    }
+    if r is .Ok(rs) {
+        for row in rs.rows {
+            if row.vals.len() > 0 {
+                if row.vals[0].as_str() is .Some(name) {
+                    if name.len() > 4 {
+                        out.push(name[4..name.len()].clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn ExportDb.get_principal(mut edb: ExportDb, id: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    edb.doc_get("principals", id)
+}
+
+pub fn ExportDb.create_principal(
+    mut edb: ExportDb,
+    id: str,
+    kind: str,
+    name: str,
+    parent_id: Option<str>,
+    meta: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let b = std.json.object()
+    b.push("id", j_str(id))
+    b.push("kind", j_str(kind))
+    b.push("name", j_str(name))
+    b.push("meta", meta)
+    match parent_id {
+        .Some(pid) => b.push("parentId", j_str(pid)),
+        .None => b.push("parentId", j_null()),
+    }
+    b.push("createdAt", j_i64(now_ms()))
+    let doc = b.finish()
+    let (stored, _) = edb.doc_put_raw("principals", doc)?
+    stored
+}
+
+pub fn ExportDb.patch_principal(
+    mut edb: ExportDb,
+    id: str,
+    parent_id: Option<str>,
+    name: str,
+    meta: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let b = std.json.object()
+    match parent_id {
+        .Some(pid) => b.push("parentId", j_str(pid)),
+        .None => b.push("parentId", j_null()),
+    }
+    b.push("name", j_str(name))
+    b.push("meta", meta)
+    edb.doc_patch_raw("principals", id, b.finish())?
+}
+
+pub fn ExportDb.mint_pit_credential(
+    mut edb: ExportDb,
+    principal_id: str,
+    label: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let secret = mint_pit_token()
+    let now = now_ms()
+    let cred_id = "cred_${random_hex(8u64)}"
+    let b = std.json.object()
+    b.push("id", j_str(cred_id))
+    b.push("principalId", j_str(principal_id))
+    b.push("type", j_str("pit"))
+    b.push("secret", j_str(secret))
+    b.push("publicId", j_null())
+    b.push("scopes", j_str_list(all_ghl_scopes()))
+    b.push("meta", std.json.object().finish())
+    b.push("label", j_str(label))
+    b.push("createdAt", j_i64(now))
+    b.push("expiresAt", j_null())
+    b.push("revokedAt", j_null())
+    b.push("lastUsedAt", j_null())
+    let _ = edb.doc_put_raw("credentials", b.finish())?
+    edb.kv_set("cred:pit:$secret", j_str(cred_id))?
+    secret
+}
+
+pub fn ExportDb.find_credential(mut edb: ExportDb, cred_type: str, secret: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if secret.is_empty() { return .None }
+    let .Some(cred_id) = edb.kv_get_str("cred:$cred_type:$secret") else { return .None }
+    edb.doc_get("credentials", cred_id)
+}
+
+pub fn ExportDb.resolve_unique(
+    mut edb: ExportDb,
+    table: str,
+    where_cols: Vec<str>,
+    values: Vec<str>,
+    doc_id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..where_cols.len() {
+        clauses.push("${where_cols[i]} = ?")
+        if i < values.len() {
+            params.push(v_text(values[i]))
+        }
+    }
+    params.push(v_text(doc_id))
+    let cond = std.text.join(clauses, " AND ")
+    let sql = "SELECT id FROM $table WHERE $cond AND id != ?"
+    let r = try { edb.db.query_params(sql, params.view_of())? }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+            return rs.rows[0].vals[0].as_str()
+        }
+    }
+    .None
+}
+
+pub fn ExportDb.query_one_str(
+    mut edb: ExportDb,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> Option<str> needs { std.sys.Fs } {
+    let r = try { edb.db.query_params(sql, params)? }
+    if r is .Ok(rs) {
+        if rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 {
+            return rs.rows[0].vals[0].as_str()
+        }
+    }
+    .None
+}

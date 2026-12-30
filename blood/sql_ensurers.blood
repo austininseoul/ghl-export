@@ -1,0 +1,551 @@
+namespace ghl_export
+
+priv fn opt_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .None => .None,
+    }
+}
+
+pub fn ensure_company(mut db: ExportDb, id: Option<str>, name: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let cid = opt_nonempty(id) ?? DEFAULT_COMPANY_ID
+    let nm = opt_nonempty(name) ?? cid.clone()
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(nm), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO companies (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", p.view_of())?
+    cid
+}
+
+pub fn ensure_location(mut db: ExportDb, id: Option<str>, company_id: Option<str>, name: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lid = opt_nonempty(id) ?? DEFAULT_LOCATION_ID
+    let cid = ensure_company(mut db, company_id, .None)?
+    let nm = opt_nonempty(name) ?? lid.clone()
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(lid), v_text(cid), v_text(nm), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO locations (id, company_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    lid
+}
+
+pub fn ensure_user(mut db: ExportDb, id: Option<str>, location_id: Option<str>, company_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(uid) = opt_nonempty(id) else { return .None }
+    let lid: Option<str> = if opt_nonempty(location_id) is .Some(l) {
+        .Some(ensure_location(mut db, .Some(l), company_id.clone(), .None)?)
+    } else {
+        .None
+    }
+    let cid: Option<str> = if opt_nonempty(company_id) is .Some(c) {
+        .Some(ensure_company(mut db, .Some(c), .None)?)
+    } else {
+        .None
+    }
+    let ts = now_iso()
+    let email = "$uid@local.test"
+    let p: Vec<bsqlite.OwnedVal> = [v_text(uid), v_opt_text(cid), v_opt_text(lid), v_text(uid), v_text(email), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO users (id, company_id, location_id, name, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(uid)
+}
+
+pub fn ensure_business(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(bid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(bid), v_text(lid), v_text(bid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO businesses (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(bid)
+}
+
+pub fn ensure_contact(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(lid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO contacts (id, location_id, full_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cid)
+}
+
+pub fn ensure_tag(mut db: ExportDb, location_id: Option<str>, name: str, explicit_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let tag_name = name.trim()
+    if tag_name.is_empty() { return .None }
+    let q1: Vec<bsqlite.OwnedVal> = [v_text(lid), v_text(tag_name)]
+    let r1 = db.query_params("SELECT id FROM tags WHERE location_id = ? AND name = ?", q1.view_of())?
+    if r1.rows.len() > 0 && r1.rows[0].vals.len() > 0 {
+        if r1.rows[0].vals[0].as_str() is .Some(found) { return .Some(found) }
+    }
+    let tid = opt_nonempty(explicit_id) ?? hash_id("tag", "$lid:$tag_name")
+    let q2: Vec<bsqlite.OwnedVal> = [v_text(tid)]
+    let r2 = db.query_params("SELECT id FROM tags WHERE id = ?", q2.view_of())?
+    if r2.rows.len() > 0 && r2.rows[0].vals.len() > 0 {
+        if r2.rows[0].vals[0].as_str() is .Some(found) { return .Some(found) }
+    }
+    let ts = now_iso()
+    let ins: Vec<bsqlite.OwnedVal> = [v_text(tid), v_text(lid), v_text(tag_name), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO tags (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", ins.view_of())?
+    let r3 = db.query_params("SELECT id FROM tags WHERE location_id = ? AND name = ?", q1.view_of())?
+    if r3.rows.len() > 0 && r3.rows[0].vals.len() > 0 {
+        if r3.rows[0].vals[0].as_str() is .Some(found) { return .Some(found) }
+    }
+    .Some(tid)
+}
+
+pub fn ensure_custom_field(
+    mut db: ExportDb,
+    id: Option<str>,
+    location_id: Option<str>,
+    name: Option<str>,
+    model: str,
+    field_key: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let fid_opt = opt_nonempty(id)
+    if fid_opt is .Some(fid) {
+        let q: Vec<bsqlite.OwnedVal> = [v_text(fid)]
+        let r = db.query_params("SELECT id FROM custom_fields WHERE id = ?", q.view_of())?
+        if r.rows.len() > 0 && r.rows[0].vals.len() > 0 {
+            if r.rows[0].vals[0].as_str() is .Some(found) { return found }
+        }
+    }
+    let fkey = opt_nonempty(field_key) ?? (fid_opt.clone() ?? (opt_nonempty(name.clone()) ?? "field"))
+    let qk: Vec<bsqlite.OwnedVal> = [v_text(lid), v_text(model), v_text(fkey)]
+    let rk = db.query_params("SELECT id FROM custom_fields WHERE location_id = ? AND model = ? AND field_key = ?", qk.view_of())?
+    if rk.rows.len() > 0 && rk.rows[0].vals.len() > 0 {
+        if rk.rows[0].vals[0].as_str() is .Some(found) { return found }
+    }
+    let final_id = fid_opt ?? hash_id("cf", "$lid:$model:$fkey")
+    let nm = opt_nonempty(name) ?? fkey.clone()
+    let ts = now_iso()
+    let ins: Vec<bsqlite.OwnedVal> = [v_text(final_id), v_text(lid), v_text(nm), v_text(fkey), v_text(model), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO custom_fields (id, location_id, name, field_key, model, data_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, \x27TEXT\x27, ?, ?)", ins.view_of())?
+    let qf: Vec<bsqlite.OwnedVal> = [v_text(final_id)]
+    let rf = db.query_params("SELECT id FROM custom_fields WHERE id = ?", qf.view_of())?
+    if rf.rows.len() > 0 && rf.rows[0].vals.len() > 0 {
+        if rf.rows[0].vals[0].as_str() is .Some(found) { return found }
+    }
+    let rk2 = db.query_params("SELECT id FROM custom_fields WHERE location_id = ? AND model = ? AND field_key = ?", qk.view_of())?
+    if rk2.rows.len() > 0 && rk2.rows[0].vals.len() > 0 {
+        if rk2.rows[0].vals[0].as_str() is .Some(found) { return found }
+    }
+    final_id
+}
+
+pub fn ensure_custom_object(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(oid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let obj_key = "custom_objects.${slugify(oid, "item")}"
+    let plural = "${oid}s"
+    let p: Vec<bsqlite.OwnedVal> = [v_text(oid), v_text(lid), v_text(obj_key), v_text(oid), v_text(plural), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO custom_objects (id, location_id, object_key, singular_label, plural_label, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(oid)
+}
+
+pub fn ensure_association(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(aid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let akey = "assoc_${slugify(aid, "item")}"
+    let p: Vec<bsqlite.OwnedVal> = [v_text(aid), v_text(lid), v_text(akey), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO associations (id, location_id, association_key, first_object_key, second_object_key, created_at, updated_at) VALUES (?, ?, ?, \x27contact\x27, \x27custom_object\x27, ?, ?)", p.view_of())?
+    .Some(aid)
+}
+
+pub fn ensure_pipeline(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(pid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(pid), v_text(lid), v_text(pid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO pipelines (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(pid)
+}
+
+pub fn ensure_pipeline_stage(mut db: ExportDb, id: Option<str>, pipeline_id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(sid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let pid_in = opt_nonempty(pipeline_id) ?? "pipe_${lid}_default"
+    let pid = ensure_pipeline(mut db, .Some(pid_in), .Some(lid.clone()))? ?? "pipe_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(sid), v_text(lid), v_text(pid), v_text(sid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO pipeline_stages (id, location_id, pipeline_id, name, position, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)", p.view_of())?
+    .Some(sid)
+}
+
+pub fn ensure_lost_reason(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(rid), v_text(lid), v_text(rid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO opportunity_lost_reasons (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(rid)
+}
+
+pub fn ensure_opportunity(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(oid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let pid = ensure_pipeline(mut db, .Some("pipe_${lid}_default"), .Some(lid.clone()))? ?? "pipe_${lid}_default"
+    let sid = ensure_pipeline_stage(mut db, .Some("stg_${lid}_default"), .Some(pid.clone()), .Some(lid.clone()))? ?? "stg_${lid}_default"
+    let cid = ensure_contact(mut db, .Some("cnt_${lid}_default"), .Some(lid.clone()))? ?? "cnt_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(oid), v_text(lid), v_text(pid), v_text(sid), v_text(cid), v_text(oid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO opportunities (id, location_id, pipeline_id, pipeline_stage_id, contact_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(oid)
+}
+
+pub fn ensure_conversation(mut db: ExportDb, id: Option<str>, location_id: Option<str>, contact_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cvid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let cid_in = opt_nonempty(contact_id) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in), .Some(lid.clone()))? ?? "cnt_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cvid), v_text(lid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO conversations (id, location_id, contact_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cvid)
+}
+
+pub fn ensure_message(mut db: ExportDb, id: Option<str>, location_id: Option<str>, conversation_id: Option<str>, contact_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(mid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let cid_in = opt_nonempty(contact_id) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in), .Some(lid.clone()))? ?? "cnt_${lid}_default"
+    let cvid_in = opt_nonempty(conversation_id) ?? "conv_${lid}_default"
+    let cvid = ensure_conversation(mut db, .Some(cvid_in), .Some(lid.clone()), .Some(cid.clone()))? ?? "conv_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(mid), v_text(lid), v_text(cvid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO messages (id, location_id, conversation_id, contact_id, direction, created_at, updated_at) VALUES (?, ?, ?, ?, \x27outbound\x27, ?, ?)", p.view_of())?
+    .Some(mid)
+}
+
+pub fn ensure_phone_pool(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(pid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(pid), v_text(lid), v_text(pid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO phone_number_pools (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(pid)
+}
+
+pub fn ensure_calendar_group(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(gid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(gid), v_text(lid), v_text(gid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO calendar_groups (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(gid)
+}
+
+pub fn ensure_calendar(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(lid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO calendars (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cid)
+}
+
+pub fn ensure_calendar_service(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(sid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(sid), v_text(lid), v_text(sid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO calendar_services (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(sid)
+}
+
+pub fn ensure_calendar_resource(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(rid), v_text(lid), v_text(rid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO calendar_resources (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(rid)
+}
+
+pub fn ensure_appointment(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(aid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let cal_id = ensure_calendar(mut db, .Some("cal_${lid}_default"), .Some(lid.clone()))? ?? "cal_${lid}_default"
+    let cnt_id = ensure_contact(mut db, .Some("cnt_${lid}_default"), .Some(lid.clone()))? ?? "cnt_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(aid), v_text(lid), v_text(cal_id), v_text(cnt_id), v_text(ts), v_text(ts), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO appointments (id, location_id, calendar_id, contact_id, start_time, end_time, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(aid)
+}
+
+pub fn ensure_meeting_room(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(rid), v_text(lid), v_text(rid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO meeting_rooms (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(rid)
+}
+
+pub fn ensure_workflow_folder(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(fid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(fid), v_text(lid), v_text(fid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO workflow_folders (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(fid)
+}
+
+pub fn ensure_workflow(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(wid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(wid), v_text(lid), v_text(wid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO workflows (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(wid)
+}
+
+pub fn ensure_workflow_enrollment(mut db: ExportDb, id: Option<str>, workflow_id: Option<str>, contact_id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(eid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let wid_in = opt_nonempty(workflow_id) ?? "wf_${lid}_default"
+    let wid = ensure_workflow(mut db, .Some(wid_in), .Some(lid.clone()))? ?? "wf_${lid}_default"
+    let cid_in = opt_nonempty(contact_id) ?? "cnt_${lid}_default"
+    let cid = ensure_contact(mut db, .Some(cid_in), .Some(lid.clone()))? ?? "cnt_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(eid), v_text(lid), v_text(wid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO workflow_enrollments (id, location_id, workflow_id, contact_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(eid)
+}
+
+pub fn ensure_product_collection(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(lid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO product_collections (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cid)
+}
+
+pub fn ensure_product(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(pid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(pid), v_text(lid), v_text(pid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO products (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(pid)
+}
+
+pub fn ensure_product_price(mut db: ExportDb, id: Option<str>, product_id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(prid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let pid_in = opt_nonempty(product_id) ?? "prod_${lid}_default"
+    let pid = ensure_product(mut db, .Some(pid_in), .Some(lid.clone()))? ?? "prod_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(prid), v_text(lid), v_text(pid), v_text(prid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO product_prices (id, location_id, product_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(prid)
+}
+
+pub fn ensure_invoice(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(iid) = opt_nonempty(id) else { return .None }
+    let q: Vec<bsqlite.OwnedVal> = [v_text(iid)]
+    let r = db.query_params("SELECT id FROM invoices WHERE id = ?", q.view_of())?
+    if !r.is_empty() { return .Some(iid) }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(iid), v_text(lid), v_text(iid), v_text(iid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO invoices (id, location_id, invoice_number, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(iid)
+}
+
+pub fn ensure_coupon(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(lid), v_text(cid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO payment_coupons (id, location_id, name, code, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cid)
+}
+
+pub fn ensure_payment_link(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(plid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(plid), v_text(lid), v_text(plid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO payment_links (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(plid)
+}
+
+pub fn ensure_payment_order(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(oid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(oid), v_text(lid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO payment_orders (id, location_id, created_at, updated_at) VALUES (?, ?, ?, ?)", p.view_of())?
+    .Some(oid)
+}
+
+pub fn ensure_payment_sub(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(sid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(sid), v_text(lid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO payment_subscriptions (id, location_id, created_at, updated_at) VALUES (?, ?, ?, ?)", p.view_of())?
+    .Some(sid)
+}
+
+pub fn ensure_domain(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(did) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let dom = "${slugify(did, "item")}.example.test"
+    let p: Vec<bsqlite.OwnedVal> = [v_text(did), v_text(lid), v_text(dom), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO domains (id, location_id, domain, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(did)
+}
+
+pub fn ensure_funnel(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(fid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(fid), v_text(lid), v_text(fid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO funnels (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(fid)
+}
+
+pub fn ensure_form(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(fid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(fid), v_text(lid), v_text(fid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO forms (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(fid)
+}
+
+pub fn ensure_survey(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(sid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(sid), v_text(lid), v_text(sid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO surveys (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(sid)
+}
+
+pub fn ensure_blog(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(bid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(bid), v_text(lid), v_text(bid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO blogs (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(bid)
+}
+
+pub fn ensure_email_template(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(eid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(eid), v_text(lid), v_text(eid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO email_templates (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(eid)
+}
+
+pub fn ensure_knowledge_base(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(kid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(kid), v_text(lid), v_text(kid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO knowledge_bases (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(kid)
+}
+
+pub fn ensure_ai_agent(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(aid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(aid), v_text(lid), v_text(aid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO ai_agents (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(aid)
+}
+
+pub fn ensure_cert_template(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(tid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(tid), v_text(lid), v_text(tid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO certificate_templates (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(tid)
+}
+
+pub fn ensure_course(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(cid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(cid), v_text(lid), v_text(cid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO courses (id, location_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(cid)
+}
+
+pub fn ensure_course_offer(mut db: ExportDb, id: Option<str>, course_id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(oid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let cid_in = opt_nonempty(course_id) ?? "crs_${lid}_default"
+    let cid = ensure_course(mut db, .Some(cid_in), .Some(lid.clone()))? ?? "crs_${lid}_default"
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(oid), v_text(lid), v_text(cid), v_text(oid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO course_offers (id, location_id, course_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", p.view_of())?
+    .Some(oid)
+}
+
+pub fn ensure_community_group(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(gid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(gid), v_text(lid), v_text(gid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO community_groups (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(gid)
+}
+
+pub fn ensure_review(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(rid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(rid), v_text(lid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO reviews (id, location_id, rating, created_at, updated_at) VALUES (?, ?, 5, ?, ?)", p.view_of())?
+    .Some(rid)
+}
+
+pub fn ensure_media_file(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(mid) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(mid), v_text(lid), v_text(mid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO media_files (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(mid)
+}
+
+pub fn ensure_marketplace_app(mut db: ExportDb, id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(aid) = opt_nonempty(id) else { return .None }
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(aid), v_text(aid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO marketplace_apps (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", p.view_of())?
+    .Some(aid)
+}
+
+pub fn ensure_webhook(mut db: ExportDb, id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(wid) = opt_nonempty(id) else { return .None }
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(wid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO webhooks (id, target_url, created_at, updated_at) VALUES (?, \x27https://example.test/webhook\x27, ?, ?)", p.view_of())?
+    .Some(wid)
+}
+
+pub fn ensure_snapshot(mut db: ExportDb, id: Option<str>, company_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(sid) = opt_nonempty(id) else { return .None }
+    let cid = ensure_company(mut db, company_id, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(sid), v_text(cid), v_text(sid), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO snapshots (id, company_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(sid)
+}
+
+pub fn ensure_dashboard(mut db: ExportDb, id: Option<str>, location_id: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some(did) = opt_nonempty(id) else { return .None }
+    let lid = ensure_location(mut db, location_id, .None, .None)?
+    let ts = now_iso()
+    let p: Vec<bsqlite.OwnedVal> = [v_text(did), v_text(lid), v_text(did), v_text(ts), v_text(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO reporting_dashboards (id, location_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", p.view_of())?
+    .Some(did)
+}

@@ -1,0 +1,445 @@
+namespace ghl_export
+
+pub fn j_null() -> std.json.Value { .Null }
+pub fn j_bool(v: bool) -> std.json.Value { .Bool { value: v } }
+pub fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn j_i64(n: i64) -> std.json.Value {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    .Number { value: std.json.Number { text: s } }
+}
+
+pub fn j_u64(n: u64) -> std.json.Value {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    .Number { value: std.json.Number { text: s } }
+}
+
+pub fn j_f64(v: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: std.text.show(v) } }
+}
+
+pub fn j_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in move items {
+        b.push(move item)
+    }
+    .List { items: b }
+}
+
+pub fn j_str_list(items: Vec<str>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        b.push(j_str(s))
+    }
+    .List { items: b }
+}
+
+pub fn j_parse(raw: str) -> Option<std.json.Value> {
+    (try { std.json.decode<std.json.Value>(raw)? }).ok()
+}
+
+pub fn j_parse_or_obj(raw: str) -> std.json.Value {
+    match j_parse(raw) {
+        .Some(v) => v,
+        .None => std.json.object().finish(),
+    }
+}
+
+pub fn j_encode(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}
+
+pub fn j_encode_pretty(v: std.json.Value) -> str {
+    let compact = std.json.encode<std.json.Value>(v)
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn j_is_obj(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+pub fn j_is_list(v: std.json.Value) -> bool {
+    v is .List { .. }
+}
+
+pub fn j_is_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+pub fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try { v.get(key)? }).ok()
+}
+
+pub fn j_get_path(v: std.json.Value, k1: str, k2: str) -> Option<std.json.Value> {
+    if j_get(v, k1) is .Some(sub) {
+        j_get(sub, k2)
+    } else {
+        .None
+    }
+}
+
+pub fn j_val_to_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+pub fn j_val_to_opt_nonempty(v: std.json.Value) -> Option<str> {
+    match j_val_to_str(v) {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+pub fn j_str_field(v: std.json.Value, key: str, fallback: str) -> str {
+    if j_get(v, key) is .Some(fv) {
+        if j_val_to_str(fv) is .Some(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+pub fn j_opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if j_get(v, key) is .Some(fv) {
+        j_val_to_opt_nonempty(fv)
+    } else {
+        .None
+    }
+}
+
+pub fn j_first_opt_str(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if j_opt_str_field(v, k) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn j_first_str(v: std.json.Value, keys: Vec<str>, fallback: str) -> str {
+    j_first_opt_str(v, keys) ?? fallback.clone()
+}
+
+pub fn j_val_to_f64(v: std.json.Value, fallback: f64) -> f64 {
+    match v {
+        .Number { value } => std.num.parse_f64(value.text) ?? fallback,
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() { fallback } else { std.num.parse_f64(t) ?? fallback }
+        },
+        .Bool { value } => if value { 1.0f64 } else { 0.0f64 },
+        _ => fallback,
+    }
+}
+
+pub fn j_val_to_i64(v: std.json.Value, fallback: i64) -> i64 {
+    match v {
+        .Number { value } => {
+            let pi: Option<i64> = try std.num.parse_i64(value.text)
+            if pi is .Some(i) {
+                i
+            } else if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                f.to_i64()
+            } else {
+                fallback
+            }
+        },
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                fallback
+            } else {
+                let pi: Option<i64> = try std.num.parse_i64(t)
+                if pi is .Some(i) { i } else if (try std.num.parse_f64(t)) is .Ok(f) { f.to_i64() } else { fallback }
+            }
+        },
+        .Bool { value } => if value { 1i64 } else { 0i64 },
+        _ => fallback,
+    }
+}
+
+pub fn j_f64_field(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if j_get(v, key) is .Some(fv) { j_val_to_f64(fv, fallback) } else { fallback }
+}
+
+pub fn j_first_f64(v: std.json.Value, keys: Vec<str>, fallback: f64) -> f64 {
+    for k in keys {
+        if j_get(v, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return j_val_to_f64(fv, fallback)
+            }
+        }
+    }
+    fallback
+}
+
+pub fn j_i64_field(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if j_get(v, key) is .Some(fv) { j_val_to_i64(fv, fallback) } else { fallback }
+}
+
+pub fn j_first_i64(v: std.json.Value, keys: Vec<str>, fallback: i64) -> i64 {
+    for k in keys {
+        if j_get(v, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return j_val_to_i64(fv, fallback)
+            }
+        }
+    }
+    fallback
+}
+
+pub fn j_val_to_bool_int(v: std.json.Value, fallback: i64) -> i64 {
+    match v {
+        .Null => fallback,
+        .Bool { value } => if value { 1i64 } else { 0i64 },
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) ?? 0.0f64
+            if f != 0.0f64 { 1i64 } else { 0i64 }
+        },
+        .Str { value } => {
+            let low = ascii_lower(value.trim())
+            match low {
+                "true" | "1" | "yes" => 1i64,
+                "false" | "0" | "no" => 0i64,
+                _ => fallback,
+            }
+        },
+        _ => fallback,
+    }
+}
+
+pub fn j_bool_int(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if j_get(v, key) is .Some(fv) { j_val_to_bool_int(fv, fallback) } else { fallback }
+}
+
+pub fn j_first_bool_int(v: std.json.Value, keys: Vec<str>, fallback: i64) -> i64 {
+    for k in keys {
+        if j_get(v, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return j_val_to_bool_int(fv, fallback)
+            }
+        }
+    }
+    fallback
+}
+
+pub fn j_val_to_iso(v: std.json.Value, fallback: str) -> str {
+    match v {
+        .Null => fallback.clone(),
+        .Number { value } => {
+            let pi: Option<i64> = try std.num.parse_i64(value.text)
+            if pi is .Some(ms) {
+                ms_to_iso(ms)
+            } else if (try std.num.parse_f64(value.text)) is .Ok(f) {
+                ms_to_iso(f.to_i64())
+            } else {
+                fallback.clone()
+            }
+        },
+        .Str { value } => if value.is_empty() { fallback.clone() } else { value.clone() },
+        _ => fallback.clone(),
+    }
+}
+
+pub fn j_first_iso(v: std.json.Value, keys: Vec<str>, fallback: str) -> str {
+    for k in keys {
+        if j_get(v, k) is .Some(fv) {
+            if !(fv is .Null) {
+                let s = j_val_to_iso(fv, "")
+                if !s.is_empty() { return s }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn j_first_opt_iso(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    let s = j_first_iso(v, keys, "")
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+pub fn j_val_to_json(v: std.json.Value, fallback: str) -> str {
+    match v {
+        .Null => fallback.clone(),
+        .Str { value } => {
+            if j_parse(value) is .Some(_) {
+                value.clone()
+            } else {
+                fallback.clone()
+            }
+        },
+        _ => j_encode(v),
+    }
+}
+
+pub fn j_first_json(v: std.json.Value, keys: Vec<str>, fallback: str) -> str {
+    for k in keys {
+        if j_get(v, k) is .Some(fv) {
+            if !(fv is .Null) {
+                return j_val_to_json(fv, fallback)
+            }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn j_enum(raw_opt: Option<str>, allowed: Vec<str>, fallback: str, aliases: Vec<(str, str)>, upper: bool) -> str {
+    let .Some(raw0) = raw_opt else { return fallback.clone() }
+    let raw = raw0.trim()
+    if raw.is_empty() { return fallback.clone() }
+    let norm = if upper { ascii_upper(raw) } else { ascii_lower(raw) }
+    let low = ascii_lower(raw)
+    for pair in aliases {
+        if pair.0 == norm { return pair.1.clone() }
+    }
+    for a in allowed {
+        if a == norm { return a.clone() }
+    }
+    for pair in aliases {
+        if pair.0 == low { return pair.1.clone() }
+    }
+    for a in allowed {
+        if ascii_lower(a) == low { return a.clone() }
+    }
+    fallback.clone()
+}
+
+pub fn j_as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items.get(i).clone())
+        }
+    }
+    out
+}
+
+pub fn j_list_field(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if j_get(v, key) is .Some(fv) { j_as_list(fv) } else { [] }
+}
+
+pub fn j_obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+        }
+    }
+    out
+}
+
+pub fn j_obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    let replaced: bool = false
+    for pair in j_obj_entries(obj) {
+        if pair.0 == key {
+            b.push(key, val)
+            replaced = true
+        } else {
+            b.push(pair.0, pair.1)
+        }
+    }
+    if !replaced {
+        b.push(key, val)
+    }
+    b.finish()
+}
+
+pub fn j_obj_merge(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let out = if j_is_obj(base) { base.clone() } else { std.json.object().finish() }
+    for pair in j_obj_entries(patch) {
+        out = j_obj_set(out, pair.0, pair.1)
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    std.enc.hex_str(digest)
+}
+
+pub fn hash_id(prefix: str, key: str) -> str {
+    let h = sha1_hex(key)
+    let short: view str = h[0..12]
+    "${prefix}_${short}"
+}
+
+pub fn slugify(raw: str, fallback: str) -> str {
+    let lower = ascii_lower(raw)
+    let b: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let prev_dash: bool = true
+    for i in 0..b.len {
+        let c = b[i]
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if is_alnum {
+            out.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    let trimmed: str = if s.ends_with("-") && s.len() > 0 {
+        s[0..(s.len() - 1)].clone()
+    } else {
+        s.clone()
+    }
+    if trimmed.is_empty() { fallback.clone() } else { trimmed }
+}
+
+pub fn normalize_exported_id(doc: std.json.Value, fallback_prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    if j_first_opt_str(doc, ["id", "_id", "uuid", "key"]) is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    let prefix = if fallback_prefix.is_empty() { "exp" } else { fallback_prefix }
+    let rnd = random_base62(10u64)
+    let ts = now_ms()
+    "${prefix}_${ts}_${rnd}"
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+pub fn build_qs(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for pair in pairs {
+        if pair.1.is_empty() { continue }
+        if first {
+            out.push("?")
+            first = false
+        } else {
+            out.push("&")
+        }
+        std.url.encode_form(mut out, pair.0)
+        out.push("=")
+        std.url.encode_form(mut out, pair.1)
+    }
+    out
+}
+
+pub fn is_http_url(s: str) -> bool {
+    let low = ascii_lower(s.trim())
+    low.starts_with("http://") || low.starts_with("https://")
+}

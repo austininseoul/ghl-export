@@ -1,0 +1,85 @@
+namespace ghl_export
+
+pub struct ClientReqError {
+    pub message: str,
+    pub status: u16,
+}
+
+pub struct HttpResponse {
+    pub ok: bool,
+    pub status: u16,
+    pub data: std.json.Value,
+    pub raw_text: str,
+    pub body: Vec<u8>,
+    pub content_type: str,
+    pub url: str,
+}
+
+pub struct AuditStats {
+    pub total_requests: u64 = 0u64,
+    pub ok_requests: u64 = 0u64,
+    pub forbidden_count: u64 = 0u64,
+    pub not_found_count: u64 = 0u64,
+    pub error_count: u64 = 0u64,
+    pub blocked_count: u64 = 0u64,
+    pub mutating_requests: u64 = 0u64,
+    pub retries: u64 = 0u64,
+    pub bytes_received: u64 = 0u64,
+}
+
+pub struct MediaJob {
+    pub url: str,
+    pub kind: str,
+    pub collection: Option<str> = .None,
+    pub record_id: Option<str> = .None,
+    pub field: Option<str> = .None,
+    pub filename: Option<str> = .None,
+}
+
+pub struct MediaDownloadItem {
+    pub url: str,
+    pub local_path: str,
+    pub sha256: str,
+    pub bytes: u64,
+    pub content_type: str,
+    pub kind: str,
+    pub collection: Option<str>,
+    pub record_id: Option<str>,
+}
+
+pub struct MediaDownloadResult {
+    pub downloaded: u64 = 0u64,
+    pub deduped: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+    pub url_to_local: Map<str, str>,
+    pub items: Vec<MediaDownloadItem>,
+}
+
+pub struct HarvestedRecord {
+    pub collection: str,
+    pub doc: std.json.Value,
+}
+
+pub struct HarvestForbidden {
+    pub domain: str,
+    pub task_key: str,
+    pub status: u16,
+}
+
+pub struct HarvestError {
+    pub domain: str,
+    pub task_key: str,
+    pub status: u16,
+    pub message: str,
+}
+
+pub struct DomainHarvestResult {
+    pub domain: str,
+    pub counts: Map<str, u64>,
+    pub records: Vec<HarvestedRecord>,
+    pub media_queue: Vec<MediaJob>,
+    pub forbidden: Vec<HarvestForbidden>,
+    pub errors: Vec<HarvestError>,
+    pub duration_ms: u64 = 0u64,
+}

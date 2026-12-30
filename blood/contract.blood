@@ -1,0 +1,317 @@
+namespace ghl_export
+
+pub const EXPORTER_VERSION: str = "1.0.0"
+pub const DEFAULT_BASE_URL: str = "https://backend.leadconnectorhq.com"
+pub const DEFAULT_API_VERSION: str = "2021-07-28"
+pub const DEFAULT_COMPANY_ID: str = "cmp_cook_demo"
+pub const DEFAULT_LOCATION_ID: str = "loc_mock_1"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Other,
+}
+
+pub fn parse_http_method(raw: str) -> HttpMethod {
+    let up = ascii_upper(raw.trim())
+    match up {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        _ => .Other,
+    }
+}
+
+pub fn http_method_str(m: HttpMethod, raw: str) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Other => ascii_upper(raw.trim()),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum GuardVerdict {
+    Allowed { reason: str },
+    Blocked { reason: str },
+}
+
+pub struct ReadOnlyViolation {
+    pub method: str,
+    pub url: str,
+    pub reason: str,
+}
+
+pub fn ReadOnlyViolation.message(v: ReadOnlyViolation) -> str {
+    "Read-only guard blocked ${v.method} ${v.url} (${v.reason})"
+}
+
+/// Validated read-only request token; only constructible through validate_read_only.
+pub struct SafeRequest {
+    pub method: HttpMethod,
+    pub method_str: str,
+    pub url: str,
+    pub reason: str,
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c = b[i]
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn extract_pathname(url_or_path: str) -> str {
+    let raw = url_or_path.trim()
+    let lower = ascii_lower(raw)
+    let work: str = if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = try { std.url.parse(raw)? }
+        match parsed {
+            .Ok(u) => {
+                let href = u.href()
+                // Strip scheme + authority
+                let after_scheme: str = if (try href.find("://")) is .Ok(idx) {
+                    href[(idx + 3)..href.len()].clone()
+                } else {
+                    href.clone()
+                }
+                if (try after_scheme.find("/")) is .Ok(slash) {
+                    after_scheme[slash..after_scheme.len()].clone()
+                } else {
+                    "/"
+                }
+            },
+            .Err(_) => raw.clone(),
+        }
+    } else {
+        raw.clone()
+    }
+    // Strip query string and fragment
+    let no_q: str = if (try work.find("?")) is .Ok(qi) {
+        work[0..qi].clone()
+    } else {
+        work.clone()
+    }
+    if (try no_q.find("#")) is .Ok(hi) {
+        no_q[0..hi].clone()
+    } else {
+        no_q
+    }
+}
+
+priv fn split_path_segments(pathname: str) -> Vec<str> {
+    let lower = ascii_lower(pathname)
+    let parts = lower.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    segs
+}
+
+priv fn check_deny_patterns(pathname: str) -> Option<str> {
+    let lower = ascii_lower(pathname)
+    let segs = split_path_segments(pathname)
+    for seg in segs {
+        match seg {
+            "messages" => return .Some("blocked_by_denylist:/messages"),
+            "sms" => return .Some("blocked_by_denylist:/sms"),
+            "send" => return .Some("blocked_by_denylist:/send"),
+            "call" | "calls" => return .Some("blocked_by_denylist:/calls?"),
+            "dial" => return .Some("blocked_by_denylist:/dial"),
+            "enroll" => return .Some("blocked_by_denylist:/enroll"),
+            "trigger" => return .Some("blocked_by_denylist:/trigger"),
+            "upsert" => return .Some("blocked_by_denylist:/upsert"),
+            "create" => return .Some("blocked_by_denylist:/create"),
+            "update" => return .Some("blocked_by_denylist:/update"),
+            "delete" => return .Some("blocked_by_denylist:/delete"),
+            "remove" => return .Some("blocked_by_denylist:/remove"),
+            "publish" => return .Some("blocked_by_denylist:/publish"),
+            "deploy" => return .Some("blocked_by_denylist:/deploy"),
+            "invite" => return .Some("blocked_by_denylist:/invite"),
+            _ => (),
+        }
+    }
+    if lower.contains("/bulk") {
+        return .Some("blocked_by_denylist:/bulk")
+    }
+    if lower.contains("/webhook") {
+        return .Some("blocked_by_denylist:/webhook")
+    }
+    if (try lower.find("/oauth/")) is .Ok(oi) {
+        let rest: view str = lower[(oi + 7)..lower.len()]
+        if rest.contains("token") {
+            return .Some("blocked_by_denylist:/oauth/*token")
+        }
+    }
+    .None
+}
+
+priv fn is_allowlisted_post_path(pathname: str) -> bool {
+    if !pathname.starts_with("/") {
+        return false
+    }
+    let segs = split_path_segments(pathname)
+    let n = segs.len()
+    if n == 2 {
+        let a = segs[0].clone()
+        let b = segs[1].clone()
+        if a == "contacts" && b == "search" { return true }
+        if a == "opportunities" && (b == "search" || b == "forecast" || b == "sales-velocity") { return true }
+        if a == "conversations" && b == "search" { return true }
+        return false
+    }
+    if n == 3 {
+        let a = segs[0].clone()
+        let b = segs[1].clone()
+        let c = segs[2].clone()
+        if a == "contacts" && b == "search" && c == "2" { return true }
+        if a == "reporting" && b == "opportunities" && c == "sales-velocity" { return true }
+        if a == "reporting" && (c == "search" || c == "list" || c == "query" || c == "report" || c == "analytics" || c == "metrics" || c == "stats") { return true }
+        if a == "emails" && c == "list" { return true }
+        if a == "audit" && b == "logs" && c == "search" { return true }
+        if a == "reputation" && b == "reviews" && c == "search" { return true }
+        return false
+    }
+    if n == 4 {
+        let a = segs[0].clone()
+        let b = segs[1].clone()
+        let c = segs[2].clone()
+        let d = segs[3].clone()
+        if a == "objects" && c == "records" && d == "search" { return true }
+        if a == "reporting" && b == "dashboards" && c == "custom" && d == "lead-source" { return true }
+        if a == "social-media-posting" && c == "posts" && d == "list" { return true }
+        if a == "workflows" && c == "logs" && d == "search" { return true }
+        return false
+    }
+    false
+}
+
+pub fn check_read_only_request(method_raw: str, url_or_path: str) -> GuardVerdict {
+    let m = parse_http_method(method_raw)
+    match m {
+        .Get | .Head => .Allowed { reason: "read_only_get" },
+        .Post => {
+            let pathname = extract_pathname(url_or_path)
+            if check_deny_patterns(pathname) is .Some(reason) {
+                return .Blocked { reason }
+            }
+            if is_allowlisted_post_path(pathname) {
+                return .Allowed { reason: "allowlisted_readonly_search_post" }
+            }
+            .Blocked { reason: "post_not_in_readonly_allowlist:$pathname" }
+        },
+        .Put | .Patch | .Delete | .Other => {
+            let ms = http_method_str(m, method_raw)
+            .Blocked { reason: "mutating_method_blocked:$ms" }
+        },
+    }
+}
+
+pub fn validate_read_only(method_raw: str, url: str) -> SafeRequest fails { ReadOnlyViolation } {
+    let m = parse_http_method(method_raw)
+    let ms = http_method_str(m, method_raw)
+    match check_read_only_request(method_raw, url) {
+        .Allowed { reason } => SafeRequest { method: m, method_str: ms, url: url.clone(), reason },
+        .Blocked { reason } => fail ReadOnlyViolation { method: ms, url: url.clone(), reason },
+    }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+pub fn ms_to_iso(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000i64 })
+}
+
+pub fn random_uuid_v4() -> str needs { std.sys.Random } {
+    let u = std.Uuid.v4() ?? std.Uuid.nil()
+    u.text()
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(num_bytes) ?? Vec.filled(num_bytes, 0u8)
+    std.enc.hex_str(raw.view_of())
+}
+
+pub fn random_base62(len: u64) -> str needs { std.sys.Random } {
+    let alphabet: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let raw = std.sys.Random.bytes(len) ?? Vec.filled(len, 0u8)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let idx = (raw[i].to_u64()) % 62u64
+        out.push_byte(alphabet[idx])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn mint_pit_token() -> str needs { std.sys.Random } {
+    "pit-${random_uuid_v4()}"
+}
+
+pub fn mint_agency_token() -> str needs { std.sys.Random } {
+    "agency-${random_uuid_v4()}"
+}
+
+pub fn all_ghl_scopes() -> Vec<str> {
+    [
+        "calendars.readonly", "calendars.write",
+        "calendars/events.readonly", "calendars/events.write",
+        "calendars/groups.readonly", "calendars/groups.write",
+        "contacts.readonly", "contacts.write",
+        "conversations.readonly", "conversations.write",
+        "conversations/message.readonly", "conversations/message.write",
+        "emails/templates.readonly", "emails/templates.write",
+        "forms.readonly", "forms.write",
+        "locations.readonly", "locations.write",
+        "locations/customFields.readonly", "locations/customFields.write",
+        "locations/customValues.readonly", "locations/customValues.write",
+        "locations/tags.readonly", "locations/tags.write",
+        "opportunities.readonly", "opportunities.write",
+        "surveys.readonly", "surveys.write",
+        "users.readonly", "users.write",
+        "workflows.readonly", "workflows.write",
+        "*",
+    ]
+}

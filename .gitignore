@@ -8,3 +8,5 @@ session*.json
 .env*
 *.tgz
 .DS_Store
+.blood/
+/ghl-export
