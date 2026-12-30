@@ -1,0 +1,168 @@
+namespace ghl_export
+
+test "read-only HTTP guard blocks mutating requests before network and logs redacted audit" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/locations/loc_test", 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on_post("/contacts/search/2", 200, "{\"contacts\":[]}")
+        http.ClientStubCtrl.on_post("/opportunities/search", 200, "{\"opportunities\":[]}")
+        http.ClientStubCtrl.on_post("/conversations/search", 200, "{\"conversations\":[]}")
+
+        let td = std.r#test.TempDir.with_prefix("ghl-guard-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } }
+        let audit_path = std.path.join(td.path(), "export-audit.jsonl")
+        let secret = "pit-super-secret-token-9999"
+        let auth = AuthKeeper.create(.None, .Some(secret.clone()), DEFAULT_API_VERSION, .Some("loc_test"), false)
+        let client = ReadOnlyClient.create("https://backend.leadconnectorhq.com", auth, 4u64, .Some(audit_path.clone()))
+
+        let blocked: Vec<(str, str)> = [
+            ("POST", "/contacts/"),
+            ("POST", "//contacts/search"),
+            ("POST", "/contacts//search"),
+            ("POST", "/objects//records/search"),
+            ("POST", "/contacts/upsert"),
+            ("POST", "/conversations/messages"),
+            ("POST", "/workflows/wf_1/enroll"),
+            ("POST", "/oauth/token"),
+            ("PUT", "/contacts/c_1"),
+            ("PATCH", "/contacts/c_1"),
+            ("DELETE", "/contacts/c_1"),
+        ]
+        for pair in blocked {
+            let blocked_hit: bool = try {
+                let _ = client.request(pair.0, pair.1, .Some(std.json.object().finish()), false, false)?
+                false
+            } catch {
+                ReadOnlyViolation { .. } => true,
+                ClientReqError { .. } => false,
+            }
+            assert blocked_hit
+        }
+
+        let r1 = client.get("/locations/loc_test")?
+        assert r1.status == 200u16
+        let r2 = client.post_search("/contacts/search/2", std.json.object().finish())?
+        assert r2.status == 200u16
+        let r3 = client.post_search("/opportunities/search", std.json.object().finish())?
+        assert r3.status == 200u16
+        let r4 = client.post_search("/conversations/search", std.json.object().finish())?
+        assert r4.status == 200u16
+
+        let stats = client.get_stats()
+        assert stats.mutating_requests == 0u64
+        assert stats.blocked_count == 11u64
+        assert stats.ok_requests == 4u64
+
+        let audit_text = std.sys.Fs.read_text(audit_path)?
+        assert !audit_text.contains(secret)
+        assert audit_text.lines().len() >= 15u64
+    }
+}
+
+test "AuthKeeper decodes JWT payload and extracts location and company IDs" {
+    provide { std.sys.Host } {
+        // payload: {"locationId":"loc_jwt_1","companyId":"cmp_jwt_1"}
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJsb2NhdGlvbklkIjoibG9jX2p3dF8xIiwiY29tcGFueUlkIjoiY21wX2p3dF8xIn0.sig"
+        let ak = AuthKeeper.create(.None, .Some(jwt), DEFAULT_API_VERSION, .None, false)
+        assert ak.get_mode() == "pit"
+        assert ak.get_location_id() == .Some("loc_jwt_1")
+        assert ak.get_company_id() == .Some("cmp_jwt_1")
+    }
+}
+
+test "CheckpointStore tracks task lifecycle and summary" {
+    provide { std.sys.Host } {
+        let cs = CheckpointStore.open(":memory:")?
+        defer CheckpointStore.close(move cs)
+        assert !cs.is_done("crm:contacts")
+        cs.mark_running("crm:contacts", "crm", "contacts")
+        cs.save_cursor("crm:contacts", .Some("{\"page\":2}"), .Some(100i64))
+        cs.mark_done("crm:contacts", .Some(150i64))
+        assert cs.is_done("crm:contacts")
+        cs.mark_running("ai:agents", "commerce-agency", "ai_agents")
+        cs.mark_forbidden("ai:agents", "403")
+        let summary = cs.summary_json()
+        assert j_i64_field(summary, "done", 0i64) == 1i64
+        assert j_i64_field(summary, "forbidden", 0i64) == 1i64
+        assert j_i64_field(summary, "totalRows", 0i64) == 150i64
+    }
+}
+
+test "SQL bridge, side-effect hooks, FTS5, views, and PostgreSQL dump work end-to-end" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ghl-sql-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)? } }
+
+        let db = ExportDb.open(":memory:")?
+        defer ExportDb.close(move db)
+
+        let _ = ensure_location(mut db, .Some("loc_1"), .Some("cmp_1"), .Some("Test Clinic"))?
+
+        let c_doc = j_parse_or_obj("{\"id\":\"cnt_1\",\"locationId\":\"loc_1\",\"firstName\":\"Maya\",\"lastName\":\"Patel\",\"name\":\"Maya Patel\",\"email\":\"maya@example.com\",\"tags\":[\"vip\"]}")
+        let _ = put_synced_doc(mut db, "contacts", c_doc)?
+
+        let p_doc = j_parse_or_obj("{\"id\":\"pipe_1\",\"locationId\":\"loc_1\",\"name\":\"Sales\",\"stages\":[{\"id\":\"stg_1\",\"name\":\"New\",\"position\":0}]}")
+        let _ = put_synced_doc(mut db, "pipelines", p_doc)?
+
+        let o_doc = j_parse_or_obj("{\"id\":\"opp_1\",\"locationId\":\"loc_1\",\"pipelineId\":\"pipe_1\",\"pipelineStageId\":\"stg_1\",\"contactId\":\"cnt_1\",\"name\":\"Deal 1\",\"status\":\"open\",\"monetaryValue\":1500}")
+        let _ = put_synced_doc(mut db, "opportunities", o_doc)?
+
+        let inv_doc = j_parse_or_obj("{\"id\":\"inv_1\",\"locationId\":\"loc_1\",\"invoiceNumber\":\"INV-1\",\"name\":\"Deposit\",\"status\":\"sent\",\"total\":250,\"amountDue\":250}")
+        let _ = put_synced_doc(mut db, "invoices", inv_doc)?
+
+        // Payment transaction hook marks invoice paid
+        let tx_doc = j_parse_or_obj("{\"id\":\"tx_1\",\"locationId\":\"loc_1\",\"invoiceId\":\"inv_1\",\"status\":\"succeeded\",\"amount\":250}")
+        let _ = put_synced_doc(mut db, "payment_transactions", tx_doc)?
+        let inv_status = db.query_one_str("SELECT status FROM invoices WHERE id = \x27inv_1\x27", [])
+        assert inv_status == .Some("paid")
+
+        // FTS5 search and analytical view
+        let matches = search_contacts_fts_ids(mut db, "loc_1", "Maya", 10i64)
+        assert matches.len() == 1u64
+        assert matches[0] == "cnt_1"
+
+        let kpis_opt = get_location_kpis_json(mut db, "loc_1")
+        assert kpis_opt is .Some(_)
+        if kpis_opt is .Some(kpis) {
+            assert j_i64_field(kpis, "total_contacts", 0i64) == 1i64
+            assert j_i64_field(kpis, "total_opportunities", 0i64) == 1i64
+        }
+
+        // PostgreSQL 16 bundle dump
+        let pg = export_postgres_bundle(mut db, td.path())?
+        assert pg.tables_exported >= 5u64
+        assert pg.rows_exported >= 5u64
+        let pg_data = std.sys.Fs.read_text(pg.data_path)?
+        assert pg_data.contains("BEGIN;")
+        assert pg_data.contains("COMMIT;")
+        assert pg_data.contains("INSERT INTO \"contacts\"")
+        assert db.fk_check().is_empty()
+    }
+}
+
+test "CLI parser validates flags and rejects invalid options" {
+    let o1 = parse_cli_args(["--location", "loc_9", "--out", "/tmp/x", "--concurrency", "4", "--skip-media", "--no-pg-dump", "--resume", "--verify", "--quiet"])?
+    assert o1.location_id == .Some("loc_9")
+    assert o1.out_dir == .Some("/tmp/x")
+    assert o1.concurrency == 4u64
+    assert o1.skip_media
+    assert !o1.pg_dump
+    assert o1.resume
+    assert o1.verify
+    assert o1.quiet
+
+    let bad_conc: bool = try {
+        let _ = parse_cli_args(["--concurrency", "0"])?
+        false
+    } catch {
+        CliParseError { .. } => true,
+    }
+    assert bad_conc
+
+    let bad_flag: bool = try {
+        let _ = parse_cli_args(["--unknown-flag"])?
+        false
+    } catch {
+        CliParseError { .. } => true,
+    }
+    assert bad_flag
+}

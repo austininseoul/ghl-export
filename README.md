@@ -181,3 +181,28 @@ console.log(manifest.records.total, manifest.sql.fkViolations);
 ## License
 
 [MIT](LICENSE)
+
+## Native Blood Binary
+
+This branch adds a zero-FFI pure-Blood 0.0.26 port (`package.blood`, `blood/*.blood`) built on first-party `bsqlite`, `http`, `tls`, and `std` (no Node.js runtime and no C `libsqlite3`/`libcurl` dependencies). All five SQL migrations and `postgres-schema.sql` embed directly into the single executable (`~8.9 MB`).
+
+Build and test on Linux x86_64:
+
+```bash
+blood check
+blood test
+blood build --release -o ghl-export
+./ghl-export --help
+```
+
+Verify behavioral parity against the Node.js reference:
+
+```bash
+node scripts/verify-parity.mjs
+```
+
+Regenerate embedded SQL constants after editing `src/sql/migrations/*.sql` or `src/sql/postgres-schema.sql`:
+
+```bash
+node scripts/gen-blood-schema.mjs
+```
