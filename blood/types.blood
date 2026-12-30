@@ -74,11 +74,17 @@ pub struct HarvestError {
     pub message: str,
 }
 
+pub struct CompletedTask {
+    pub task_key: str,
+    pub row_count: i64,
+}
+
 pub struct DomainHarvestResult {
     pub domain: str,
     pub counts: Map<str, u64>,
     pub records: Vec<HarvestedRecord>,
     pub media_queue: Vec<MediaJob>,
+    pub completed_tasks: Vec<CompletedTask>,
     pub forbidden: Vec<HarvestForbidden>,
     pub errors: Vec<HarvestError>,
     pub duration_ms: u64 = 0u64,

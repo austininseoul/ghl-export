@@ -85,6 +85,18 @@ pub fn ExportDb.open(path: str) -> ExportDb needs { std.sys.Fs, std.sys.Clock } 
     edb
 }
 
+pub fn ExportDb.open_readonly(path: str) -> ExportDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    ExportDb {
+        db,
+        path: path.clone(),
+        is_memory: true,
+        created_doc_tables: Set.new<str>(),
+        hook_guards: Set.new<str>(),
+    }
+}
+
 pub fn ExportDb.close(move edb: ExportDb) needs { std.sys.Fs } {
     let ExportDb { db, path: _, is_memory, created_doc_tables: _, hook_guards: _ } = move edb
     if !is_memory {
@@ -105,6 +117,7 @@ pub fn ExportDb.run_migrations(mut edb: ExportDb) needs { std.sys.Fs, std.sys.Cl
         }
     }
     let migs = all_migrations()
+    let pending: Vec<(str, str, str)> = []
     for mig in migs {
         let filename = mig.0.clone()
         let sql = mig.1.clone()
@@ -113,14 +126,30 @@ pub fn ExportDb.run_migrations(mut edb: ExportDb) needs { std.sys.Fs, std.sys.Cl
         } else {
             filename.clone()
         }
-        if applied.contains(version) { continue }
-        let _ = edb.db.exec(sql)?
-        let ts = now_iso()
-        let params: Vec<bsqlite.OwnedVal> = [v_text(version), v_text(filename), v_text(ts)]
-        let _ = edb.db.exec_params(
-            "INSERT OR IGNORE INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
-            params.view_of(),
-        )?
+        if !applied.contains(version) {
+            pending.push((version, filename, sql))
+        }
+    }
+    if pending.is_empty() { return }
+    let _ = edb.db.exec("BEGIN;")?
+    let ts = now_iso()
+    let tx_res: Result<(), bsqlite.Error> = try {
+        for item in pending {
+            let _ = edb.db.exec(item.2)?
+            let params: Vec<bsqlite.OwnedVal> = [v_text(item.0), v_text(item.1), v_text(ts)]
+            let _ = edb.db.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)",
+                params.view_of(),
+            )?
+        }
+        let _ = edb.db.exec("COMMIT;")?
+    }
+    match tx_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _ = try { edb.db.exec("ROLLBACK;")? }
+            fail e
+        },
     }
 }
 
@@ -239,6 +268,7 @@ pub fn ExportDb.kv_del(mut edb: ExportDb, k: str) needs { std.sys.Fs } fails { b
 }
 
 pub fn ExportDb.ensure_doc_table(mut edb: ExportDb, col: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_safe_collection_name(col) { fail bsqlite.Error.Usage }
     if edb.created_doc_tables.contains(col) { return }
     let tbl = "doc_$col"
     let _ = edb.db.exec(

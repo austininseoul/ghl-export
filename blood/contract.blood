@@ -183,7 +183,7 @@ priv fn check_deny_patterns(pathname: str) -> Option<str> {
 }
 
 priv fn is_allowlisted_post_path(pathname: str) -> bool {
-    if !pathname.starts_with("/") {
+    if !pathname.starts_with("/") || pathname.contains("//") {
         return false
     }
     let segs = split_path_segments(pathname)
