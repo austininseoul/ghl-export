@@ -1,8 +1,8 @@
 # ghl-export
 
-Standalone, zero-dependency, read-only CLI that exports a GoHighLevel / LeadConnector sub-account workspace to SQLite, PostgreSQL 16 SQL, SHA-256 content-addressed media files, and raw JSONL.
+Standalone, zero-dependency, read-only CLI that exports a GoHighLevel / LeadConnector sub-account workspace to SQLite (110 relational tables), PostgreSQL 16 SQL, SHA-256 content-addressed media files, and raw JSONL.
 
-Requires Node.js `>=22.13` (uses built-in `node:sqlite`).
+Ships as both a zero-FFI pure-Blood `0.0.26` native binary (`~8.9 MB`, zero runtime dependencies) and a Node.js `>=22.13` implementation (`node:sqlite`).
 
 ## Install
 
@@ -184,7 +184,7 @@ console.log(manifest.records.total, manifest.sql.fkViolations);
 
 ## Native Blood Binary
 
-This branch adds a zero-FFI pure-Blood 0.0.26 port (`package.blood`, `blood/*.blood`) built on first-party `bsqlite`, `http`, `tls`, and `std` (no Node.js runtime and no C `libsqlite3`/`libcurl` dependencies). All five SQL migrations and `postgres-schema.sql` embed directly into the single executable (`~8.9 MB`).
+Includes a zero-FFI pure-Blood 0.0.26 native port (`package.blood`, `blood/*.blood`) built on first-party `bsqlite`, `http`, `tls`, and `std` (no Node.js runtime and no C `libsqlite3`/`libcurl` dependencies). All five SQL migrations and `postgres-schema.sql` embed directly into the single executable (`~8.9 MB`).
 
 Build and test on Linux x86_64:
 
